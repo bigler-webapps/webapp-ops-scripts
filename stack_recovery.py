@@ -995,6 +995,8 @@ class RecoveryTransaction:
                 "services": self.services,
                 "cutover": dict(carried_cutover) if self.pending_rollback else {},
             }
+            if old and "closure_provenance" in old:
+                self.record["closure_provenance"] = old["closure_provenance"]
             if len(self.record["repair_ids"]) > 100:
                 raise RecoveryError("too many repair IDs in one recovery record")
             _write_startup_gate(self.project, "blocked", self.record, self.state_root)
@@ -1484,6 +1486,186 @@ class RecoveryTransaction:
             del _local.transaction
         self._release()
         self._entered = False
+        return False
+
+
+class StagingDeployAdmission(RecoveryTransaction):
+    """Hold the recovery lock across a staging deploy and close its barrier.
+
+    The launcher calls admit(), before_activate(), then verified(evidence) or
+    failed(). Evidence contains source_sha, run_id, attempt, image_digest and
+    services and one_shot_services (Compose service names).
+    A context manager also fails closed if the caller exits prematurely.
+    """
+
+    def __init__(self, project: str, app: str | None = None, source: str | None = None, **kwargs):
+        super().__init__(project, app if app is not None else "unknown", "staging-deploy",
+                         source if source is not None else "unknown", **kwargs)
+        self.app = app
+        self.source = source
+        self.inert = False
+        self._activated = False
+        self._verified = False
+
+    def admit(self):
+        if self.fd is not None or getattr(_local, "transaction", None) or getattr(_local, "writer", None):
+            raise RecoveryError("deploy admission requires a fresh host lock")
+        self._acquire()
+        try:
+            if read_host_reservation(self.state_root) or read_auto_restart(self.state_root):
+                raise RecoveryError("host maintenance is unresolved")
+            record = read_status(self.project, self.state_root)
+            gate = read_startup_gate(self.project, self.state_root)
+            if gate:
+                if self.app is None:
+                    self.app = _safe_component(gate.get("app"), "app")
+                if self.source is None:
+                    self.source = _safe_component(gate.get("source"), "source")
+                if (gate.get("app") != self.app or gate.get("source") != self.source
+                        or gate.get("project") != self.project or self.project != f"{self.app}_staging"
+                        or (record and any(gate.get(k) != record.get(k)
+                                           for k in ("project", "app", "source")))):
+                    raise RecoveryError("staging recovery deploy identity mismatch")
+            if (not gate or gate["gate"] == "open") and (not record or record.get("status") == "completed"):
+                self.inert = True
+                self.record = record
+            else:
+                cutover = record.get("cutover") if record else None
+                if (not self.project.endswith("_staging") or not gate or gate["gate"] != "blocked"
+                        or not record or record.get("status") == "completed"
+                        or record.get("project") != self.project or record.get("app") != self.app
+                        or record.get("source") != self.source
+                        or any(gate.get(k) != record.get(k) for k in ("project", "app", "source", "operation_id"))
+                        or record.get("database") != "completed"
+                        or record.get("artifacts") not in STATUSES["artifacts"] - {"failed"}
+                        or (cutover is not None and not isinstance(cutover, dict))
+                        or (cutover or {}).get("state") in CUTOVER_UNRESOLVED):
+                    raise RecoveryError("staging recovery deploy admission refused")
+                self.record = record
+            _local.transaction = self
+            return True
+        except BaseException:
+            self._release()
+            raise
+
+    def __enter__(self):
+        self.admit()
+        return self
+
+    def _active(self):
+        if self.fd is None or getattr(_local, "transaction", None) is not self:
+            raise RecoveryError("deploy admission is not active")
+
+    def before_activate(self):
+        self._active()
+        if not self.inert:
+            _write_startup_gate(self.project, "open", self.record, self.state_root)
+            self._activated = True
+
+    def _finish(self):
+        if getattr(_local, "transaction", None) is self:
+            del _local.transaction
+        self._release()
+
+    def verified(self, evidence: dict):
+        self._active()
+        if self.inert:
+            result = self.record
+            self._finish()
+            self._verified = True
+            return result
+        if not self._activated or not isinstance(evidence, dict):
+            raise RecoveryError("deploy activation and evidence are required")
+        keys = ("source_sha", "run_id", "attempt", "image_digest")
+        if any(not isinstance(evidence.get(k), str) or not evidence[k].strip() or len(evidence[k]) > 256 for k in keys):
+            raise RecoveryError("incomplete deploy provenance")
+        one_shot = evidence.get("one_shot_services", [])
+        if not isinstance(one_shot, list) or any(not isinstance(x, str) or not x for x in one_shot):
+            raise RecoveryError("invalid one-shot service inventory")
+        expected = evidence.get("services")
+        if not isinstance(expected, list) or any(not isinstance(x, str) for x in expected):
+            raise RecoveryError("invalid deploy service inventory")
+        ps = self._docker("ps", "-a", "-q", "-f", f"label=com.docker.compose.project={self.project}")
+        ids = [x.strip() for x in ps.stdout.splitlines() if x.strip()]
+        if not ids:
+            raise RecoveryError("no deployed services found")
+        items = json.loads(self._docker("inspect", *ids).stdout)
+        services = []
+        for item in items:
+            labels = (item.get("Config") or {}).get("Labels") or {}
+            if labels.get("com.docker.compose.project") != self.project:
+                raise RecoveryError("foreign container in deploy inventory")
+            name = labels.get("com.docker.compose.service")
+            if not name:
+                raise RecoveryError("unlabelled deploy service")
+            if name == "db" or name in one_shot or str(labels.get("com.docker.compose.oneoff", "false")).lower() == "true":
+                continue
+            state = item.get("State") or {}
+            if not state.get("Running") or (state.get("Health") or {}).get("Status") in {"unhealthy", "starting"}:
+                raise RecoveryError("deployed service is not healthy and running")
+            services.append(name)
+        if not services or len(items) != len(ids):
+            raise RecoveryError("incomplete deploy service inventory")
+        if set(expected) - {"db"} - set(one_shot) - set(services):
+            raise RecoveryError("missing deployed service")
+        repairs = []
+        for rid in self.record.get("repair_ids", []):
+            target = self.state_root / "repairs" / f"{_safe_component(rid, 'repair id')}.json"
+            item = _read_json(target)
+            if not item or item.get("status") != "pending" or any(item.get(k) != getattr(self, k) for k in ("project", "app", "source")):
+                raise RecoveryError("repair identity does not match successful deploy")
+            repairs.append((target, item))
+        self.record.update(migration="completed", checks="completed", application="running",
+                           observed_application="running", status="completed", updated_at=int(time.time()),
+                           completed_by_deploy={k: evidence[k] for k in keys},
+                           satisfied_repair_ids=sorted(target.stem for target, _ in repairs))
+        _write_json(self.path, self.record)
+        _write_startup_gate(self.project, "open", self.record, self.state_root)
+        for target, item in repairs:
+            item.update(status="completed", satisfied_by=self.record["operation_id"])
+            _write_json(target, item)
+        result = self.record
+        self._finish()
+        self._verified = True
+        return result
+
+    def failed(self):
+        if self._verified:
+            return self.record
+        self._active()
+        try:
+            if not self.inert:
+                _write_startup_gate(self.project, "blocked", self.record, self.state_root)
+                self.record.update(status="recovery-required", application="unknown", observed_application="unknown",
+                                   updated_at=int(time.time()))
+                _write_json(self.path, self.record)
+                services = self._load_services()
+                for service in services:
+                    self._docker("update", "--restart=no", service["id"])
+                if services:
+                    self._docker("stop", *(service["id"] for service in services))
+                self.record.update(application="stopped", observed_application="stopped")
+                _write_json(self.path, self.record)
+            return self.record
+        finally:
+            self._finish()
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                self.failed()
+            except BaseException:
+                pass
+            finally:
+                if self.fd is not None:
+                    try:
+                        self._finish()
+                    except BaseException:
+                        pass
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.fd is not None:
+            self.failed()
         return False
 
 
