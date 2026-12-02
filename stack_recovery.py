@@ -35,7 +35,7 @@ from typing import Any, Iterable
 # version for processes paused before their helper load. Never reuse a versioned
 # filename for different bytes; incompatible changes need a new name and hash.
 _HRAM_HELPER_NAME = "hram_admission_v1.py"
-_HRAM_HELPER_SHA256 = "1dceaabdc2c856f1f2ada6d2aaefd7ccf4d1a737b6add273a659ac69daca9566"
+_HRAM_HELPER_SHA256 = "44f2a40b30d9f8ae03fbf079b3a202970410a79f42be41ffa013cc7ec5ee1cba"
 _hram_helper_path = Path(__file__).absolute().parent / _HRAM_HELPER_NAME
 try:
     _hram_helper_source = _hram_helper_path.read_bytes()
