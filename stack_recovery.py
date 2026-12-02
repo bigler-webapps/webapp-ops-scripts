@@ -18,16 +18,43 @@ import os
 import re
 import signal
 import shlex
+import socket
 import stat
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any, Iterable
 
+# The management roles must install this exact, root-owned immutable file
+# before atomically publishing this stack_recovery.py, and retain every prior
+# version for processes paused before their helper load. Never reuse a versioned
+# filename for different bytes; incompatible changes need a new name and hash.
+_HRAM_HELPER_NAME = "hram_admission_v1.py"
+_HRAM_HELPER_SHA256 = "1dceaabdc2c856f1f2ada6d2aaefd7ccf4d1a737b6add273a659ac69daca9566"
+_hram_helper_path = Path(__file__).absolute().parent / _HRAM_HELPER_NAME
+try:
+    _hram_helper_source = _hram_helper_path.read_bytes()
+except OSError as exc:
+    raise ImportError("required hram admission helper unavailable") from exc
+if hashlib.sha256(_hram_helper_source).hexdigest() != _HRAM_HELPER_SHA256:
+    raise ImportError("required hram admission helper hash mismatch")
+_hram_admission = types.ModuleType("hram_admission_v1")
+_hram_admission.__file__ = str(_hram_helper_path)
+exec(compile(_hram_helper_source, str(_hram_helper_path), "exec"), _hram_admission.__dict__)
+del _hram_helper_source
+
 LOCK_PATH = Path("/tmp/deploy-server.lock")
 STATE_ROOT = Path("/var/lib/webapp-recovery")
+HRAM_ADMISSION_ROOT = Path("/var/lib/webapp-hram-admission")
+# Provisioned independently of the reservation directory, under the same
+# root-controlled parent. Both objects must be retained for enrolled hosts.
+HRAM_ENABLEMENT_NAME = "webapp-hram-admission.enabled"
+HRAM_ENABLEMENT_CONTENT = b"webapp-hram-admission-v1\n"
 STATE_GROUP = "deploy"
 SCHEMA_VERSION = 1
 IDENTITY_PATH = Path("/usr/local/lib/webapp-recovery/identity.json")
@@ -46,6 +73,17 @@ STATUSES = {
     "application": {"expected", "stopped", "running", "healthy", "unhealthy", "unknown", "failed"},
 }
 _local = threading.local()
+
+
+def _reset_lock_tracking_after_fork() -> None:
+    # The child owns no Python-level nesting relationship with the parent.
+    # Leave inherited descriptors alone: their kernel locks still matter.
+    global _local
+    _local = threading.local()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_lock_tracking_after_fork)
 # WM-INF-129: the cutover journal kept in the recovery record. `state` is "running" from the first change of the active data until
 # the new state is verified, "rolling_back"/"rollback_failed" while the last verified state is restored. An unresolved state is rolled
 # back before anything else happens to the application.
@@ -493,6 +531,9 @@ def finish_auto_restart(project: str, container_id: str, started_at: str, *, run
 def _raw_host_lock(lock_path: Path | str = LOCK_PATH, lock_timeout: float = 300.0,
                    *, read_only: bool = False):
     """Take the common host lock without writer admission for reservation control."""
+    if (getattr(_local, "writer", None) is not None or getattr(_local, "transaction", None) is not None
+            or getattr(_local, "raw_host_lock", False)):
+        raise RecoveryError("host reservation lock cannot be reentered")
     fd = _open_lock(Path(lock_path), read_only=read_only)
     deadline = time.monotonic() + lock_timeout
     try:
@@ -504,7 +545,11 @@ def _raw_host_lock(lock_path: Path | str = LOCK_PATH, lock_timeout: float = 300.
                 if time.monotonic() >= deadline:
                     raise RecoveryError("timed out waiting for destination recovery lock")
                 time.sleep(min(0.1, max(deadline - time.monotonic(), 0)))
-        yield fd
+        _local.raw_host_lock = True
+        try:
+            yield fd
+        finally:
+            del _local.raw_host_lock
     finally:
         os.close(fd)
 
@@ -523,6 +568,7 @@ def begin_provisioning_reservation(run_id: str, *, lock_path: Path | str = LOCK_
     identity = _safe_component(run_id, "provisioning run id")
     root = Path(state_root)
     with _raw_host_lock(lock_path, lock_timeout):
+        _check_hram_admission()
         _mkdir_state_root(root, test_path=root != STATE_ROOT)
         existing = _read_json(_host_reservation_path(root))
         if existing:
@@ -556,6 +602,7 @@ def finish_provisioning_reservation(run_id: str, *, success: bool,
     root = Path(state_root)
     path = _host_reservation_path(root)
     with _raw_host_lock(lock_path, lock_timeout):
+        _check_hram_admission()
         current = _read_json(path)
         if not current:
             raise RecoveryError("no host provisioning reservation exists")
@@ -574,6 +621,41 @@ def finish_provisioning_reservation(run_id: str, *, success: bool,
         return failed
 
 
+def _open_hram_admission_dir() -> int:
+    return _hram_admission._open_hram_admission_dir(sys.modules[__name__])
+
+
+def _read_hram_admission(dir_fd: int) -> dict[str, Any] | None:
+    return _hram_admission._read_hram_admission(sys.modules[__name__], dir_fd)
+
+
+def _unique_hram_fields(pairs):
+    return _hram_admission._unique_hram_fields(sys.modules[__name__], pairs)
+
+
+def _hram_admission_enabled() -> bool:
+    return _hram_admission._hram_admission_enabled(sys.modules[__name__])
+
+
+def _check_hram_admission() -> None:
+    return _hram_admission._check_hram_admission(sys.modules[__name__])
+
+
+def reserve_hram_admission(project: str, operation: str, operation_id: str, container_id: str, container_started_at: str, deadline: float, *,
+                           lock_path: Path | str = LOCK_PATH, state_root: Path | str = STATE_ROOT,
+                           lock_timeout: float = 300.0) -> dict[str, Any]:
+    return _hram_admission.reserve_hram_admission(sys.modules[__name__], project, operation, operation_id, container_id, container_started_at, deadline,
+                                                   lock_path=lock_path, state_root=state_root, lock_timeout=lock_timeout)
+
+
+def check_hram_clearance(*, lock_path: Path | str = LOCK_PATH, lock_timeout: float = 300.0) -> bool:
+    return _hram_admission.check_hram_clearance(sys.modules[__name__], lock_path=lock_path, lock_timeout=lock_timeout)
+
+
+def release_hram_admission(*, lock_path: Path | str = LOCK_PATH, lock_timeout: float = 300.0) -> bool:
+    return _hram_admission.release_hram_admission(sys.modules[__name__], lock_path=lock_path, lock_timeout=lock_timeout)
+
+
 def admit_writer(project: str | None, state_root: Path | str = STATE_ROOT, *,
                  _allow_auto_restart_marker: bool = False) -> None:
     """Fail closed while a durable recovery barrier is present.
@@ -582,6 +664,7 @@ def admit_writer(project: str | None, state_root: Path | str = STATE_ROOT, *,
     recovery uses RecoveryTransaction, whose receiver boundary authenticates
     source and operation independently.
     """
+    _check_hram_admission()
     reservation = read_host_reservation(state_root)
     if reservation:
         raise RecoveryError("host provisioning reservation is active; ordinary writer refused")
@@ -679,6 +762,7 @@ def reconcile_completed_maintenance_reboot(*, lock_path: Path | str = LOCK_PATH,
                                           state_root: Path | str = STATE_ROOT) -> None:
     """A different kernel boot proves the old reboot requester has terminated."""
     with _raw_host_lock(lock_path):
+        _check_hram_admission()
         current = read_host_reservation(state_root)
         if (current and current.get("kind") == "maintenance-reboot"
                 and current.get("boot_id") != _boot_id()):
@@ -900,6 +984,7 @@ class RecoveryTransaction:
             self._entered = True
             return self
         try:
+            _check_hram_admission()
             if read_host_reservation(self.state_root):
                 raise RecoveryError("host provisioning reservation is active; recovery refused")
             if read_auto_restart(self.state_root):
@@ -1512,6 +1597,7 @@ class StagingDeployAdmission(RecoveryTransaction):
             raise RecoveryError("deploy admission requires a fresh host lock")
         self._acquire()
         try:
+            _check_hram_admission()
             if read_host_reservation(self.state_root) or read_auto_restart(self.state_root):
                 raise RecoveryError("host maintenance is unresolved")
             record = read_status(self.project, self.state_root)
