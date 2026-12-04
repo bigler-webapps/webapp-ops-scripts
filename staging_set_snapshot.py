@@ -1,12 +1,11 @@
 """B2 tag hram-staging-set: absolute Docker volume _data paths contain
 infrastructure/<selected>, runs/<selected>, jobs, scenarios and data.
 This snapshot is for staging, not disaster recovery.
-unsafe_path indicates a missing, symlinked, or escaping host path.
+unsafe_path indicates a missing, symlinked, or escaping path, checked inside the backend container.
 """
 
 import json
 import os
-import stat
 import re
 import subprocess
 import tempfile
@@ -65,23 +64,34 @@ def selection(docker):
     return container["Id"], mounts[0]["Source"], relative
 
 
-def safe_paths(root, relative):
-    """Check only the selected paths and their components below the volume root."""
+# Runs inside the backend container as its own user: the host volume path is not readable by the
+# receiver account (/var/lib/docker is root-only), the mounted destination is. argv: root, paths...
+# Exit 0 only when every component is present, none is a symlink and nothing escapes the root.
+CHECK_SCRIPT = (
+    "import os,stat,sys\n"
+    "root=sys.argv[1]\n"
+    "try:\n"
+    " real=os.path.realpath(root)\n"
+    " for path in sys.argv[2:]:\n"
+    "  cur=root\n"
+    "  for part in path.split('/'):\n"
+    "   if part in ('','.','..'): sys.exit(1)\n"
+    "   cur=os.path.join(cur,part)\n"
+    "   if stat.S_ISLNK(os.lstat(cur).st_mode): sys.exit(1)\n"
+    "  if os.path.commonpath((real,os.path.realpath(cur)))!=real: sys.exit(1)\n"
+    "except (OSError,ValueError): sys.exit(1)\n"
+)
+
+
+def safe_paths(docker, container, relative):
+    """Check the selected paths and their components inside the container, below the mounted destination.
+    A failing check command (missing path, symlink, escape, script error) is unsafe; a timeout or a
+    missing docker binary propagates and is reported as a selector failure."""
     try:
-        real_root = os.path.realpath(root)
-        for path in relative:
-            current = root
-            for component in path.split("/"):
-                if component in ("", ".", ".."):
-                    return False
-                current = os.path.join(current, component)
-                if stat.S_ISLNK(os.lstat(current).st_mode):
-                    return False
-            if os.path.commonpath((real_root, os.path.realpath(current))) != real_root:
-                return False
-        return True
-    except (OSError, ValueError):
+        command(docker + ["exec", container, "python", "-I", "-c", CHECK_SCRIPT, DESTINATION] + relative)
+    except subprocess.CalledProcessError:
         return False
+    return True
 
 
 def backup(docker, restic, repository, host):
@@ -91,7 +101,7 @@ def backup(docker, restic, repository, host):
             return EMPTY_SELECTION
         container, root, relative = selected
         # This narrows the TOCTOU window; restic reads the paths later.
-        if not safe_paths(root, relative):
+        if not safe_paths(docker, container, relative):
             return UNSAFE_PATH
         # du runs as the backend user, which has access to its mounted artifacts;
         # do not follow symlinks, matching restic's default behaviour.

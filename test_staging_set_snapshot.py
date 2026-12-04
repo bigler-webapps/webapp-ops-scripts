@@ -1,13 +1,18 @@
+import ast
 import builtins
 import json
 import os
 import subprocess
+import sys
 import types
+from pathlib import Path
 
 import pytest
 import backup
 import staging_set_snapshot as staging
 import volume_selection as volumes
+
+real_run = subprocess.run  # the unpatched runner, for the check script executed for real
 
 
 def install_commands(monkeypatch, *, answers=None, size=123, failure=False):
@@ -182,6 +187,73 @@ def test_staging_step_skipped_without_host_and_repository(monkeypatch, capsys, h
     assert "STAGING_SET=" not in capsys.readouterr().out
 
 
+def run_check_for_real(monkeypatch, root):
+    """Execute the container check script on this machine, with the mounted destination mapped to `root`."""
+    inner = staging.subprocess.run
+
+    def run(cmd, **kwargs):
+        if staging.CHECK_SCRIPT in cmd:
+            args = [sys.executable, "-I", "-c", staging.CHECK_SCRIPT, str(root)] + cmd[cmd.index(staging.DESTINATION) + 1:]
+            return real_run(args, **kwargs)
+        return inner(cmd, **kwargs)
+
+    monkeypatch.setattr(staging.subprocess, "run", run)
+
+
+def test_the_check_runs_in_the_container_and_never_touches_the_host_volume(monkeypatch):
+    calls = install_commands(monkeypatch)
+    lstats = []
+    monkeypatch.setattr(staging.os, "lstat", lambda *a, **k: lstats.append(a) or (_ for _ in ()).throw(PermissionError()))
+    monkeypatch.setattr(staging.os.path, "realpath", lambda *a, **k: lstats.append(a) or (_ for _ in ()).throw(PermissionError()))
+    result = staging.backup(["docker"], "restic", "repo", "research-prod")
+    assert result == "ok bytes=123"
+    assert lstats == []
+    checks = [cmd for cmd, _ in calls if staging.CHECK_SCRIPT in cmd]
+    assert len(checks) == 1
+    cmd = checks[0]
+    assert cmd[:4] == ["docker", "exec", "backend-id", "python"]
+    assert cmd[cmd.index(staging.CHECK_SCRIPT) + 1] == staging.DESTINATION
+    assert not any(str(arg).startswith("/var/lib/docker") for arg in cmd)
+    order = [i for i, (c, _) in enumerate(calls) if staging.CHECK_SCRIPT in c or "du" in c]
+    assert staging.CHECK_SCRIPT in calls[order[0]][0] and "du" in calls[order[1]][0]
+
+
+def test_no_host_path_check_remains_in_the_module():
+    tree = ast.parse(Path(staging.__file__).read_text(encoding="utf-8"))
+    used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | {
+        n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    assert not used & {"lstat", "realpath", "commonpath", "S_ISLNK", "stat"}
+    assert "stat" not in {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+
+
+@pytest.mark.parametrize("failure", [subprocess.CalledProcessError(1, "docker"), subprocess.CalledProcessError(126, "docker")])
+def test_a_failing_check_command_is_unsafe_and_nothing_runs_after_it(monkeypatch, failure):
+    calls = install_commands(monkeypatch)
+    inner = staging.subprocess.run
+
+    def run(cmd, **kwargs):
+        if staging.CHECK_SCRIPT in cmd:
+            raise failure
+        return inner(cmd, **kwargs)
+
+    monkeypatch.setattr(staging.subprocess, "run", run)
+    assert staging.backup(["docker"], "restic", "repo", "research-prod") == staging.UNSAFE_PATH
+    assert not [cmd for cmd, _ in calls if cmd[0] == "restic" or "du" in cmd]
+
+
+def test_a_check_that_cannot_run_is_a_selector_failure_not_unsafe(monkeypatch):
+    install_commands(monkeypatch)
+    inner = staging.subprocess.run
+
+    def run(cmd, **kwargs):
+        if staging.CHECK_SCRIPT in cmd:
+            raise subprocess.TimeoutExpired(cmd, 120)
+        return inner(cmd, **kwargs)
+
+    monkeypatch.setattr(staging.subprocess, "run", run)
+    assert staging.backup(["docker"], "restic", "repo", "research-prod") == staging.SELECTOR_FAILURE
+
+
 @pytest.mark.parametrize("case", ["infrastructure", "entry", "outside", "missing", "clean"])
 def test_host_path_guard(monkeypatch, tmp_path, capsys, case):
     root = tmp_path / "volume" / "_data"
@@ -202,6 +274,7 @@ def test_host_path_guard(monkeypatch, tmp_path, capsys, case):
             except (OSError, NotImplementedError) as exc:
                 pytest.skip(f"symlink creation unavailable: {exc}")
     calls = install_commands(monkeypatch)
+    run_check_for_real(monkeypatch, root)
     monkeypatch.setattr(staging, "selection", lambda _: ("backend-id", str(root),
                         ["infrastructure/build", "runs/run", "jobs", "scenarios", "data"]))
     result = staging.backup(["docker"], "restic", "repo", "research-prod")
