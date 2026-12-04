@@ -117,7 +117,8 @@ def backup(docker, restic, repository, host):
     env["RESTIC_REPOSITORY"] = repository
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n") as path_file:
-            path_file.write("".join(root + "/" + path + "\n" for path in relative))
+            # --files-from-raw reads NUL-separated names; a newline would be part of the name.
+            path_file.write("".join(root + "/" + path + "\0" for path in relative))
             path_file.flush()
             result = subprocess.run([restic, "backup", "--host", host, "--tag", TAG,
                                      "--files-from-raw", path_file.name], env=env, capture_output=True, text=True,
@@ -131,4 +132,4 @@ def backup(docker, restic, repository, host):
             return SNAPSHOT_FAILURE
     except (OSError, subprocess.SubprocessError):
         return SNAPSHOT_FAILURE
-    return SUCCESS + f" bytes={size}"
+    return SUCCESS  # exactly the code: backup.py prints it as STAGING_SET=<code>, which the receiver matches closed

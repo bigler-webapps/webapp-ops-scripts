@@ -68,15 +68,12 @@ def test_mapping_and_bounded_retention(monkeypatch):
     assert selected == ("backend-id", "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data",
                         ["infrastructure/build-1", "infrastructure/build-2", "runs/run-1",
                          "jobs", "scenarios", "data"])
-    assert staging.backup(["docker"], "restic", "repo", "research-prod") == "ok bytes=123"
-    assert written == [
-        "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data/infrastructure/build-1\n"
-        "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data/infrastructure/build-2\n"
-        "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data/runs/run-1\n"
-        "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data/jobs\n"
-        "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data/scenarios\n"
-        "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data/data\n"
-    ]
+    assert staging.backup(["docker"], "restic", "repo", "research-prod") == "ok"
+    base = "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data/"
+    # --files-from-raw is NUL-separated: one entry per selected path, no newline anywhere.
+    assert written == [base + "infrastructure/build-1\0" + base + "infrastructure/build-2\0" + base + "runs/run-1\0"
+                       + base + "jobs\0" + base + "scenarios\0" + base + "data\0"]
+    assert "\n" not in written[0] and written[0].count("\0") == 6
     restic = [(cmd, kw) for cmd, kw in calls if cmd[0] == "restic"]
     assert [cmd for cmd, _ in restic] == [
         ["restic", "backup", "--host", "research-prod", "--tag", "hram-staging-set",
@@ -206,7 +203,7 @@ def test_the_check_runs_in_the_container_and_never_touches_the_host_volume(monke
     monkeypatch.setattr(staging.os, "lstat", lambda *a, **k: lstats.append(a) or (_ for _ in ()).throw(PermissionError()))
     monkeypatch.setattr(staging.os.path, "realpath", lambda *a, **k: lstats.append(a) or (_ for _ in ()).throw(PermissionError()))
     result = staging.backup(["docker"], "restic", "repo", "research-prod")
-    assert result == "ok bytes=123"
+    assert result == "ok"
     assert lstats == []
     checks = [cmd for cmd, _ in calls if staging.CHECK_SCRIPT in cmd]
     assert len(checks) == 1
@@ -278,7 +275,7 @@ def test_host_path_guard(monkeypatch, tmp_path, capsys, case):
     monkeypatch.setattr(staging, "selection", lambda _: ("backend-id", str(root),
                         ["infrastructure/build", "runs/run", "jobs", "scenarios", "data"]))
     result = staging.backup(["docker"], "restic", "repo", "research-prod")
-    assert result == ("ok bytes=123" if case == "clean" else staging.UNSAFE_PATH)
+    assert result == ("ok" if case == "clean" else staging.UNSAFE_PATH)
     assert bool([cmd for cmd, _ in calls if cmd[0] == "restic"]) == (case == "clean")
     assert bool([cmd for cmd, _ in calls if "du" in cmd]) == (case == "clean")
     assert str(root) not in capsys.readouterr().out
