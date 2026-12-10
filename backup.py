@@ -12,7 +12,6 @@ import os
 import sys
 import re
 import json
-import gzip
 import shutil
 import datetime
 import tempfile
@@ -296,6 +295,17 @@ def perform_db_dumps() -> List[str]:
 
     targets = discover_docker_targets()
 
+    if targets:
+        try:
+            probe = subprocess.run(
+                ["gzip", "--rsyncable", "-c"], input=b"", stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, check=False,
+            )
+            if probe.returncode != 0:
+                fail("gzip --rsyncable support is required for database dumps.")
+        except OSError as exc:
+            fail(f"Cannot probe gzip --rsyncable support: {exc}")
+
     log(f"Dump targets: {len(targets)}")
     success_count = 0
     dump_filenames: List[str] = []
@@ -320,14 +330,20 @@ def perform_db_dumps() -> List[str]:
                     if p.stdout is None:
                         raise RuntimeError("pg_dump stdout pipe not available")
 
-                    with gzip.open(tmpfile, "wb") as gz:
-                        shutil.copyfileobj(p.stdout, gz)
-
+                    with open(tmpfile, "wb") as output, tempfile.TemporaryFile() as gzip_err:
+                        gzip_cmd = ["gzip", "--rsyncable", "-c"]
+                        compressed = subprocess.run(
+                            gzip_cmd, stdin=p.stdout, stdout=output, stderr=gzip_err, check=False,
+                        )
+                        if compressed.returncode != 0:
+                            gzip_err.seek(0)
+                            err = gzip_err.read().decode("utf-8", errors="replace")
+                            raise subprocess.CalledProcessError(compressed.returncode, gzip_cmd, stderr=err)
                 finally:
                     if p.stdout:
                         p.stdout.close()
+                    rc = p.wait()
 
-                rc = p.wait()
                 if rc != 0:
                     errf.seek(0)
                     err = errf.read().decode("utf-8", errors="replace")

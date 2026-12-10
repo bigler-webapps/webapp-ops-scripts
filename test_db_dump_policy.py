@@ -3,6 +3,7 @@
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,7 @@ def test_dump_argv_excludes_only_declared_target(monkeypatch, tmp_path, capsys):
             return 0
 
     monkeypatch.setattr(backup.subprocess, "Popen", Process)
+    monkeypatch.setattr(backup.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
     backup.perform_db_dumps()
     assert [arg for arg in commands[0] if arg.startswith("--exclude-table-data=")] == [
         "--exclude-table-data=public.results_teachingreferralflow",
@@ -75,6 +77,7 @@ def test_dump_argv_uses_supplied_policy_for_each_target(monkeypatch, tmp_path):
             return 0
 
     monkeypatch.setattr(backup.subprocess, "Popen", Process)
+    monkeypatch.setattr(backup.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
     backup.perform_db_dumps()
     assert commands == [
         backup.DOCKER_CMD + ["exec", "-i", "one", "pg_dump", "-U", "u1",

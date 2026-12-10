@@ -106,6 +106,7 @@ def _perform_mock_dumps(monkeypatch, tmp_path, targets, run_start, completion_ti
             return 0
 
     monkeypatch.setattr(backup.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+    monkeypatch.setattr(backup.subprocess, "run", lambda *args, **kwargs: types.SimpleNamespace(returncode=0))
 
     def fake_run_cmd(cmd, env=None, cwd=None, show_on_success=False):
         gzip_checks.append(cmd)
