@@ -45,9 +45,9 @@ Two landing stages. Stage 2 starts only after stage 1's measurement is recorded,
 
 **Stage 1 — deduplicating dumps and measurement**
 1. Dumps are written with rsyncable gzip compression. The output stays a valid gzip stream that every existing consumer reads unchanged. A host whose gzip path cannot produce rsyncable output fails the dump step with a clear message and never falls back silently.
-2. Measurement per host, over at least 7 nightly runs before and after the change:
-   - restic's "Added to the repository";
-   - the B2 bucket size.
+2. Measurement per host:
+   - before the change, an estimate: the nightly `.sql.gz` dump sizes, plus restic's "Added to the repository" of the nightly runs since 2026-12-08 excluding the first full upload; recorded explicitly as an estimate;
+   - after the change, at least 7 nightly runs of restic's "Added to the repository" and the B2 bucket size.
    Recorded in the Completion section.
 
 **Stage 2 — rotation and retention** (B2 repository only)
@@ -148,5 +148,7 @@ Live evidence, recorded in the Completion section:
 To be filled by the Orchestrator. Stage 1 and stage 2 are separate landings under this ID; WM-SEC-46 has its own review rounds.
 
 ## Gate record
+
+Gate #1 approved by the operator 2026-12-10 (click in session local_1e5f212a-77db-4423-a507-983adf826bc4), with one decision: stage 1 lands without waiting for 7 measured nights before the change; the before-baseline is an estimate (dump sizes plus the nightly runs since 2026-12-08 excluding the first full upload). Part A scope point 2 updated accordingly. Stage 2 still starts only after the 7 measured nights after the change are recorded.
 
 ## Completion
