@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "wo": "OPS-BAK-7",
+  "criteria": [
+    {
+      "id": "OPS-BAK-7-T1",
+      "type": "T",
+      "scope": "ops-scripts"
+    }
+  ]
+}

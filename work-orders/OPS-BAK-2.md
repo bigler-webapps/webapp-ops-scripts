@@ -75,3 +75,7 @@ Tier 3, infra lane: production backup on every production host.
 To be filled by the Orchestrator.
 
 ## Gate record
+
+## Completion
+
+Closed at reduced scope 2026-12-10 by operator decision (Security chat). Landed: the dump exclusion of decision 4 (`109a683`). Moved to OPS-BAK-7, with decisions 1-3 carried over unchanged: rsyncable compression, the before/after measurement, the retention 14/8/12 and the privacy-statement search.

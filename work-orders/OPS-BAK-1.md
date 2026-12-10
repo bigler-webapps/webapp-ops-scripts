@@ -97,6 +97,7 @@ Status 2026-11-19: code landed, WO stays in-review. Not done (need prod/B2 acces
 - RESULT, run 44547953641, 2026-11-19 14:50 UTC, mhaas-prod, snapshot 35fcd3d5 (host mhaas-prod): PASS. Cinevia production dump `cinevia_production-db-1_cinevia_2026-11-19T143736Z.sql.gz` loaded into the throwaway DB: 83 tables, 29 with rows, key table `django_migrations` 95 rows. Kira media volume: snapshot 136 files / 356698559 bytes, restored 136 files / 356698559 bytes (equal). Nothing live touched, nothing written to B2.
 - Still open: first runs of main-prod, innoservice-prod and research-prod (volume selection there unverified live), B2 bucket sizes before/after. After those the WO can be set done.
 - Findings for the register: stale volumes not touched (non-goal); `restore.yml` not repaired.
+- Closed 2026-12-10 by operator decision (Security chat). The first runs of main-prod, innoservice-prod and research-prod are covered by the nightly backups that are green on every host. The B2 bucket-size measurement moves to OPS-BAK-7 stage 1; the old buckets have been replaced by the WM-SEC-42 buckets.
 
 ## Gate record
 
