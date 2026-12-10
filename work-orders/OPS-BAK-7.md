@@ -152,3 +152,13 @@ To be filled by the Orchestrator. Stage 1 and stage 2 are separate landings unde
 Gate #1 approved by the operator 2026-12-10 (click in session local_1e5f212a-77db-4423-a507-983adf826bc4), with one decision: stage 1 lands without waiting for 7 measured nights before the change; the before-baseline is an estimate (dump sizes plus the nightly runs since 2026-12-08 excluding the first full upload). Part A scope point 2 updated accordingly. Stage 2 still starts only after the 7 measured nights after the change are recorded.
 
 ## Completion
+
+### Stage 1 (2026-12-10)
+
+- Landed: webapp-ops-scripts `a9de5901bddb28af7d79874ff3a6a452e7d1efa5` (code), `f657395` (register in-review). `perform_db_dumps` pipes pg_dump through `gzip --rsyncable -c`; a probe runs once when targets exist and fails the dump step with a clear message if unsupported (no silent fallback). Dump file names, `.sql.gz` and the `gzip -t` check are unchanged. Tests: new `test_backup_rsyncable_dumps.py` (real-gzip round trip skips where `gzip --rsyncable` is unavailable), mock adjustments in `test_backup.py` and `test_db_dump_policy.py`. Scope `ops-scripts`: 469 tests, 0 failures, 1 skipped.
+- Implementer: configured implementation worker, fix worker for review round 1 (all findings in one dispatch), one test line fixed by the Orchestrator after round 2.
+- Review: codex/gpt-6-luna, gpt-6.1-terra · lenses: envelope, regression, duplication, tests, sec_review · 6 raised · 6 accepted · worst accepted: defect · carried: 0 (round 2 raised one test defect, fixed directly after the closing pass).
+- Part B: accurate.
+- Rollout: pin bump in WM-INF-244 (webapp-management `f8e7ba02fb15724ab74d77e1d619fd65081f710f`, receivers pin `dcd6d75` -> `a9de5901`); `backup-receiver-enable-main-prod|innoservice-prod|research-prod|mhaas-prod` applied 2026-12-10, all ok (ok=34 changed=2 failed=0). First rsyncable night: 2026-12-11 (about 02:46 UTC).
+- Before-baseline: ESTIMATE, not a measurement (Gate #1 decision). No diagnose exposes dump sizes or restic "Added to the repository"; the figures are the operator's B2 console readout of 2026-12-10 about 11:00 UTC, after that night's backup. The buckets were created 2026-12-08, so each size includes the first full upload. innoservice-prod 360.6 MB / 72 files, main-prod 1.4 GB / 184 files, mhaas-prod 484.5 MB / 97 files, research-prod 3.4 GB / 275 files. OPS-BAK-1 volume figure: about 13.6 GB.
+- Open: after-measurement of at least 7 nightly runs (restic "Added to the repository" per host and B2 bucket size), running to 2026-12-17; stage 2; WM-SEC-46; privacy-statement search (scope point 9). Status stays in-review until the measurement is recorded.
