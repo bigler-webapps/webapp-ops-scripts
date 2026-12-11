@@ -1,0 +1,5 @@
+# OPS-REC-10 — Readers clear a cleared hram reservation
+
+Pointer stub. The Envelope, Part B and Gate record live in webapp-management `work-orders/WM-INF-218.md`. This ID carries the webapp-ops-scripts half: `_check_hram_admission` and `reserve_hram_admission` in `hram_admission_v1.py` apply the existing clearance rule and remove a cleared record while the caller holds the host lock; tests in `test_hram_admission.py` and `test_hram_reservation_crash.py`.
+
+## Gate record
