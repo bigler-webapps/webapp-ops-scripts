@@ -45,15 +45,15 @@ def _b2_commands(monkeypatch, enabled=None):
     return [cmd[1:] for cmd, repo in calls if repo == "s3:repo"]
 
 
-def test_b2_unlock_disabled_by_default(monkeypatch):
-    assert backup.B2_STALE_UNLOCK_ENABLED is False
-    assert ["unlock"] not in _b2_commands(monkeypatch)
-
-
-def test_b2_unlock_when_explicitly_enabled(monkeypatch):
-    commands = _b2_commands(monkeypatch, True)
+def test_b2_unlock_enabled_by_default(monkeypatch):
+    assert backup.B2_STALE_UNLOCK_ENABLED is True
+    commands = _b2_commands(monkeypatch)
     assert commands[0] == ["unlock"]
     assert commands.count(["unlock"]) == 1
+
+
+def test_b2_unlock_skipped_when_switched_off(monkeypatch):
+    assert ["unlock"] not in _b2_commands(monkeypatch, False)
 
 
 def test_b2_old_version_refused_before_repository_commands(monkeypatch, capsys):

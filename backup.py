@@ -48,9 +48,9 @@ LAST_B2_SNAPSHOT_ID_FILE = Path("/srv/backups/.last_b2_snapshot_id")
 LAST_RUN_DUMPS_FILE = Path("/srv/backups/.last_run_dumps")
 
 RESTIC_BIN = os.environ.get("RESTIC_BIN_OVERRIDE") or shutil.which("restic") or "/usr/bin/restic"
-# Enable only as the last landed change of WM-INF-147, after every B2 client
-# enforces the 0.16 floor on its trunk.
-B2_STALE_UNLOCK_ENABLED = False
+# Enabled as the last landed change of WM-INF-147: every B2 client enforces the
+# 0.16 floor on its trunk and the receivers run the floor build.
+B2_STALE_UNLOCK_ENABLED = True
 DEBUG = os.environ.get("DEBUG") == "1"
 
 # Retention policy
