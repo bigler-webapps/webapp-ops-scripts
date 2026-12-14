@@ -7,3 +7,5 @@ Deliverable in this repository: `README.md` rewritten to list the scripts that e
 ## Gate record
 
 ## Completion
+
+Tier 1 · tests: none · self-check: `README.md` rewritten: script table checked against each script's own header, the false monthly-janitor and pushed-by-workflow statements removed, pinning by commit or LF-blob SHA-256 stated, link to `ARCHITECTURE.md`; its relative link resolves; no internal host, tag, port, IP or credential-location text. Part B: accurate. Foreign open paths: `hram_admission_v1.py` (modified), `hram_admission.py` (untracked), `__pycache__/`, `pytest-of-micha_bigler/` (untracked output).
