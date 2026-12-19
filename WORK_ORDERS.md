@@ -1,6 +1,6 @@
 # Work-Order Register - Work orders - webapp-ops-scripts
 
-Repo token: `OPS`. Stream `REC`: targeted data-recovery tooling. Stream `BAK`: nightly backup coverage and restore drills.
+Repo token: `OPS`. Stream `REC`: targeted data-recovery tooling. Stream `BAK`: nightly backup coverage and restore drills. Stream `DEPS`: weekly dependency updates written by the local `/weekly-dependencies` run (WS-GOV-262), one WO per ISO week, on `main`.
 Historical `WM-OPS-*` files retain their existing IDs; their index is in webapp-management.
 
 The register is `work-orders/register.jsonl` (one JSON object per work order); read and write it only
