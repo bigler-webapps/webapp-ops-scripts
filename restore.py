@@ -15,6 +15,7 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import restic_rotation as rotation
 import stack_recovery
 
 RESTIC_BIN = os.environ.get("RESTIC_BIN_OVERRIDE") or shutil.which("restic") or "/usr/bin/restic"
@@ -241,7 +242,29 @@ def get_snapshot_by_id(env: dict, snapshot_id: str):
     return snaps[0]["id"], snaps[0]["time"]
 
 
-def resolve_snapshot(env: dict, snapshot_arg: str):
+def resolve_rotated_snapshot(env: dict, snapshot_arg: str, repository_name=None):
+    """Snapshot of a rotated remote repository family: the newest daily one across all repositories, or an
+    explicit one. `env` is re-pointed at the repository that holds the chosen snapshot."""
+    try:
+        selection = rotation.resolve_selection(
+            RESTIC_BIN, env["RESTIC_REPOSITORY"], env, datetime.now(timezone.utc), snapshot_arg, repository_name)
+    except rotation.RotationError as exc:
+        log(f"ERROR: {exc}.")
+        sys.exit(1)
+    for name in selection.unreadable:
+        log(f"WARNING: repository {name} could not be read"
+            + ("; it holds nothing newer than the chosen snapshot." if snapshot_arg == "latest" else "."))
+    env["RESTIC_REPOSITORY"] = selection.url
+    log(f"Snapshot repository: {selection.name}")
+    return selection.snapshot["id"], selection.snapshot["time"]
+
+
+def resolve_snapshot(env: dict, snapshot_arg: str, repository_name=None):
+    if rotation.in_family(env.get("RESTIC_REPOSITORY", "")):
+        return resolve_rotated_snapshot(env, snapshot_arg, repository_name)
+    if repository_name:
+        log("ERROR: --snapshot-repository applies only to a rotated repository (a remote URL ending in /restic).")
+        sys.exit(1)
     if snapshot_arg == "latest":
         return get_latest_snapshot(env)
     return get_snapshot_by_id(env, snapshot_arg)
@@ -667,7 +690,7 @@ def mode_in_place(args):
         sys.exit(1)
 
     log(f"Resolving snapshot '{args.snapshot}'...")
-    snapshot_id, snap_time_str = resolve_snapshot(env, args.snapshot)
+    snapshot_id, snap_time_str = resolve_snapshot(env, args.snapshot, getattr(args, "snapshot_repository", None))
     log(f"Using Snapshot ID: {snapshot_id}")
     log(f"Snapshot Date: {snap_time_str}")
 
@@ -740,7 +763,7 @@ def mode_dump_only(args):
         sys.exit(1)
 
     log(f"Resolving snapshot '{args.snapshot}'...")
-    snapshot_id, snap_time_str = resolve_snapshot(env, args.snapshot)
+    snapshot_id, snap_time_str = resolve_snapshot(env, args.snapshot, getattr(args, "snapshot_repository", None))
     log(f"Using Snapshot ID: {snapshot_id}")
     log(f"Snapshot Date: {snap_time_str}")
 
@@ -871,6 +894,11 @@ def main():
     parser.add_argument("--target-env", help="Required for in-place and import-only.")
     parser.add_argument("--source-env", help="Required for dump-only (e.g. production).")
     parser.add_argument("--snapshot", default="latest", help="Used in in-place and dump-only modes.")
+    parser.add_argument(
+        "--snapshot-repository",
+        help="Remote (rotated) repository holding the snapshot: 'restic' or 'restic-<yyyymmdd>'. "
+             "Without it 'latest' is the newest daily snapshot across all repositories and an id is searched in all of them.",
+    )
     parser.add_argument("--output-dir", help="Required for dump-only — where to write dump.sql.gz + manifest.json.")
     parser.add_argument("--dump-file", help="Required for import-only — path to a local .sql.gz produced by dump-only.")
     parser.add_argument("--operation-id", help="Stable recovery correlation ID supplied by an authorized retry.")

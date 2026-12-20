@@ -3,7 +3,9 @@
 Run: pytest test_volume_backup.py
 """
 
+import datetime
 import json
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -14,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import backup  # noqa: E402
 import generate_paths as gp  # noqa: E402
 import volume_selection as vs  # noqa: E402
+from restic_fake import FakeRestic  # noqa: E402
 
 CFG = vs.load_config()
 
@@ -100,24 +103,31 @@ def _report():
     ]
 
 
-def _patch_restic(monkeypatch, stderr, ok=False):
+DELIVERED = "s3:https://s3.example.test/bucket-202612/restic"
+NOW = datetime.datetime(2027, 1, 5, 3, 0, tzinfo=datetime.timezone.utc)  # active repository restic-20270104
+
+
+def _patch_restic(monkeypatch, stderr):
+    """A B2 backup over the fake restic whose `restic backup` fails with `stderr`."""
+    fake = FakeRestic({"restic-20270104": []})
     monkeypatch.setattr(backup, "RESTIC_PASSWORD", "pw")
     monkeypatch.setattr(backup.os, "uname", lambda: types.SimpleNamespace(nodename="h1"), raising=False)
-    monkeypatch.setattr(backup, "restic_repo_ready", lambda env, name: None)
-    calls = []
+    monkeypatch.setattr(backup, "require_b2_version", lambda *_: None)
+    monkeypatch.setattr(subprocess, "run", fake.subprocess_run)
 
     def fake_run_cmd(cmd, env=None, cwd=None, show_on_success=False):
-        calls.append(cmd)
-        return ok, "snapshot abcdef12 saved" if ok else "", stderr
+        if "backup" in cmd:
+            return False, "", stderr
+        return fake.run_cmd(cmd, env=env)
 
     monkeypatch.setattr(backup, "run_cmd", fake_run_cmd)
-    return calls
+    return fake
 
 
 def test_unreadable_selected_volume_fails_and_is_named(monkeypatch, capsys):
     monkeypatch.setattr(backup, "VOLUME_REPORT", _report())
     _patch_restic(monkeypatch, "open /var/lib/docker/volumes/b/_data: permission denied")
-    ok, snap = backup.run_restic("repo", "B2")
+    ok, snap = backup.run_restic(DELIVERED, "B2", now=NOW)
     out = capsys.readouterr().out
     assert (ok, snap) == (False, None)
     assert "VOLUME GAP: b_production_media_volume" in out
@@ -127,7 +137,7 @@ def test_unreadable_selected_volume_fails_and_is_named(monkeypatch, capsys):
 def test_unselected_unreadable_path_is_not_named_as_a_volume_gap(monkeypatch, capsys):
     monkeypatch.setattr(backup, "VOLUME_REPORT", _report())
     _patch_restic(monkeypatch, "open /var/lib/docker/volumes/other/_data: permission denied")
-    backup.run_restic("repo", "B2")
+    backup.run_restic(DELIVERED, "B2", now=NOW)
     assert "VOLUME GAP" not in capsys.readouterr().out
 
 
@@ -137,7 +147,7 @@ def test_summary_reports_count_and_size(monkeypatch, capsys):
     monkeypatch.setattr(backup, "ensure_restic_available", lambda: None)
     monkeypatch.setattr(backup, "generate_paths_file", lambda: None)
     monkeypatch.setattr(backup, "perform_db_dumps", lambda: [])
-    monkeypatch.setattr(backup, "run_restic", lambda url, name, unlock_stale=False: (True, "snap1"))
+    monkeypatch.setattr(backup, "run_restic", lambda url, name, unlock_stale=False, now=None: (True, "snap1"))
     monkeypatch.setattr(backup, "record_b2_snapshot", lambda s: None)
     monkeypatch.setattr(backup, "record_run_dumps", lambda d: None)
     backup.main()

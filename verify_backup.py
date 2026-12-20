@@ -16,6 +16,7 @@ Exit code:
 - 1 on any failure
 """
 
+import argparse
 import os
 import sys
 import json
@@ -28,6 +29,7 @@ from typing import Dict, List, Optional
 # The receiver runs this script with `python -I`, which leaves the script
 # directory off sys.path; the sibling restic_version module must still load.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import restic_rotation as rotation  # noqa: E402
 
 # --- Config ---
 REPO_URL = os.environ.get("RESTIC_REPO_B2")
@@ -192,7 +194,23 @@ def list_host_snapshots(env: dict, host: str, explicit_id: Optional[str] = None)
     return json.loads(res.stdout)
 
 
-def get_target_snapshot(env: dict, host: str, explicit_id: Optional[str]) -> tuple[str, str]:
+def get_target_snapshot(env: dict, host: str, explicit_id: Optional[str],
+                        repository_name: Optional[str] = None) -> tuple[str, str]:
+    """Pick the snapshot to verify. For a rotated repository family (a remote URL ending in /restic) the
+    newest daily snapshot of this host across all repositories (or the explicit id, searched in all of
+    them, or in the named repository) wins, and `env` is re-pointed at the repository holding it. Any
+    other repository is not rotated and keeps the single-repository selection."""
+    if rotation.in_family(env.get("RESTIC_REPOSITORY", "")):
+        selection = rotation.resolve_selection(
+            RESTIC_BIN, env["RESTIC_REPOSITORY"], env, datetime.now(timezone.utc),
+            explicit_id or "latest", repository_name, host=host, active_first=True)
+        for name in selection.unreadable:
+            print(f"[WARNING] repository {name} could not be read"
+                  + ("; it holds nothing newer than the chosen snapshot." if not explicit_id else "."))
+        env["RESTIC_REPOSITORY"] = selection.url
+        return selection.snapshot["id"], selection.snapshot["time"]
+    if repository_name:
+        raise RuntimeError("--snapshot-repository applies only to a rotated repository (a remote URL ending in /restic)")
     snapshots = list_host_snapshots(env, host, explicit_id)
     chosen = choose_snapshot(snapshots, explicit_id)
     return chosen["id"], chosen["time"]
@@ -246,7 +264,14 @@ def verify_gzip_stream_from_restic(env: dict, snapshot_id: str, path: str) -> No
         raise RuntimeError(f"gzip integrity check failed for {path}: {gz_err}")
 
 
-def main() -> int:
+def main(argv=()) -> int:
+    parser = argparse.ArgumentParser(description="Verify this host's newest B2 backup snapshot.")
+    parser.add_argument(
+        "--snapshot-repository",
+        help="Remote repository holding the snapshot: 'restic' or 'restic-<yyyymmdd>'. "
+             "Without it the snapshot is searched across all repositories of the host.",
+    )
+    args = parser.parse_args(list(argv))
     print("=== Starting Strict Backup Verification (Freshness + GZIP) ===")
 
     if not REPO_URL or not REPO_PWD:
@@ -277,7 +302,8 @@ def main() -> int:
             print(f"-> No {LAST_B2_SNAPSHOT_ID_FILE} found; falling back to newest snapshot for host '{host}'.")
 
         print("-> Checking snapshots...")
-        latest_id, snap_time_str = get_target_snapshot(env, host, explicit_id)
+        latest_id, snap_time_str = get_target_snapshot(env, host, explicit_id, args.snapshot_repository)
+        print(f"-> Snapshot repository: {rotation.name_of(env['RESTIC_REPOSITORY'])}")
         print(f"-> Latest snapshot ID: {latest_id}")
         print(f"-> Snapshot Date:      {snap_time_str}")
 
@@ -345,10 +371,13 @@ def main() -> int:
         print("[SUCCESS] Backup is FRESH and VALID (all selected dumps passed gzip integrity).")
         return 0
 
+    except rotation.RotationError as e:
+        print(f"[CRITICAL FAILURE] No snapshot to verify: {e}")
+        return 1
     except Exception as e:
         print(f"[CRITICAL ERROR] Script crashed: {e}")
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

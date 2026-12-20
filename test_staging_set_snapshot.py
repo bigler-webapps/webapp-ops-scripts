@@ -1,22 +1,40 @@
 import ast
 import builtins
+import datetime
 import json
 import os
 import subprocess
 import sys
 import types
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 import backup
 import staging_set_snapshot as staging
 import volume_selection as volumes
+from restic_fake import FakeRestic, snap
 
 real_run = subprocess.run  # the unpatched runner, for the check script executed for real
 
+DELIVERED = "s3:https://s3.example.test/bucket-202612/restic"
+NOW = datetime.datetime(2027, 1, 5, 3, 0, tzinfo=datetime.timezone.utc)  # period start 2027-01-04
+ACTIVE = "s3:https://s3.example.test/bucket-202612/restic-20270104"
 
-def install_commands(monkeypatch, *, answers=None, size=123, failure=False):
+
+def staging_family():
+    """A fake restic family: four older staging-set snapshots in two period repositories and a daily one."""
+    staged = ("hram-staging-set",)
+    host = "research-prod"
+    return FakeRestic({
+        "restic-20261221": [snap("a" * 64, "2026-12-22T03:00:00Z", staged, host), snap("b" * 64, "2026-12-30T03:00:00Z", staged, host),
+                            snap("x" * 64, "2027-01-02T03:00:00Z", ("daily",), host)],
+        "restic-20270104": [snap("c" * 64, "2027-01-04T01:00:00Z", staged, host), snap("d" * 64, "2027-01-04T02:00:00Z", staged, host)],
+    }, now_iso="2027-01-05T03:00:00.000000000+00:00")
+
+
+def install_commands(monkeypatch, *, answers=None, size=123, failure=False, restic=None):
     calls = []
+    restic = restic or staging_family()
     answers = answers or {"infrastructure": ["build-2", "build-1"], "runs": ["run-1"]}
     container = {"Id": "backend-id", "Config": {"Labels": {
         "com.docker.compose.project": "hram_production", "com.docker.compose.service": "backend"}},
@@ -25,6 +43,8 @@ def install_commands(monkeypatch, *, answers=None, size=123, failure=False):
 
     def fake_run(cmd, **kwargs):
         calls.append((cmd, kwargs))
+        if cmd[0] == "restic":
+            return restic.subprocess_run(cmd, **kwargs)
         if "ps" in cmd:
             out = "backend-id"
         elif "inspect" in cmd:
@@ -44,7 +64,8 @@ def install_commands(monkeypatch, *, answers=None, size=123, failure=False):
 
 
 def test_mapping_and_bounded_retention(monkeypatch):
-    calls = install_commands(monkeypatch)
+    fake = staging_family()
+    calls = install_commands(monkeypatch, restic=fake)
     monkeypatch.setattr(staging, "safe_paths", lambda *_: True)
     written = []
 
@@ -68,21 +89,29 @@ def test_mapping_and_bounded_retention(monkeypatch):
     assert selected == ("backend-id", "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data",
                         ["infrastructure/build-1", "infrastructure/build-2", "runs/run-1",
                          "jobs", "scenarios", "data"])
-    assert staging.backup(["docker"], "restic", "repo", "research-prod") == "ok"
+    assert staging.backup(["docker"], "restic", DELIVERED, "research-prod", NOW) == "ok"
     base = "/var/lib/docker/volumes/hram_production_pipeline_artifacts_volume/_data/"
     # --files-from-raw is NUL-separated: one entry per selected path, no newline anywhere.
     assert written == [base + "infrastructure/build-1\0" + base + "infrastructure/build-2\0" + base + "runs/run-1\0"
                        + base + "jobs\0" + base + "scenarios\0" + base + "data\0"]
     assert "\n" not in written[0] and written[0].count("\0") == 6
     restic = [(cmd, kw) for cmd, kw in calls if cmd[0] == "restic"]
+    base_url = DELIVERED[:-len("restic")]
+    read = ["restic", "snapshots", "--json", "--no-lock", "--host", "research-prod"]
     assert [cmd for cmd, _ in restic] == [
         ["restic", "backup", "--host", "research-prod", "--tag", "hram-staging-set",
          "--files-from-raw", "/tmp/staging-paths"],
-        ["restic", "forget", "--prune", "--host", "research-prod", "--tag", "hram-staging-set",
-         "--group-by", "host,tag", "--keep-last", "3"],
+        read, read, read,  # the candidates: legacy, the previous period, the active one
+        ["restic", "forget", "--prune", "--", "b" * 64, "a" * 64],
     ]
-    assert all(kw["env"]["RESTIC_REPOSITORY"] == "repo" for _, kw in restic)
-    assert [kw["timeout"] for _, kw in restic] == [3600, 1800]
+    assert [kw["env"]["RESTIC_REPOSITORY"] for _, kw in restic] == [
+        ACTIVE, base_url + "restic", base_url + "restic-20261221", ACTIVE, base_url + "restic-20261221"]
+    assert [kw["timeout"] for _, kw in restic] == [3600, 120, 120, 120, 1800]
+    # Family bound: the newest three staging-set snapshots of the host exist over all repositories, nothing else.
+    held = {name: sorted(s["id"][:1] for s in snaps if "hram-staging-set" in s["tags"]) for name, snaps in fake.repos.items()}
+    assert held == {"restic-20261221": [], "restic-20270104": ["0", "c", "d"]}  # "0" is the snapshot just made
+    assert [s["id"] for s in fake.repos["restic-20261221"]] == ["x" * 64]  # the daily snapshot is untouched
+    assert fake.commands("init") == [] and [name for name, args in fake.calls if args[0] == "backup"] == ["restic-20270104"]
     du = next(cmd for cmd, _ in calls if "du" in cmd)
     assert not any("pipeline_cache" in p or "calibration_outputs" in p for p in du)
     assert all(kw.get("timeout") == staging.TIMEOUT_SECONDS for cmd, kw in calls if cmd[0] == "docker")
@@ -108,16 +137,38 @@ def test_dr_selection_and_gate_unchanged():
     assert "*pipeline_artifacts*" in cfg["exclude"] and "*calibration_outputs*" in cfg["exclude"]
 
 
-def test_dr_retention_is_tagged(monkeypatch):
+def test_the_local_retention_is_the_tagged_14_8_12_forget(monkeypatch):
     calls = []
     monkeypatch.setattr(backup, "RESTIC_PASSWORD", "pw")
     monkeypatch.setattr(backup, "restic_repo_ready", lambda *args: None)
     monkeypatch.setattr(backup.os, "uname", lambda: types.SimpleNamespace(nodename="research-prod"), raising=False)
     monkeypatch.setattr(backup, "run_cmd", lambda cmd, **kw: (calls.append(cmd) or True, "snapshot abcdef12 saved", ""))
-    monkeypatch.setattr(backup, "require_b2_version", lambda *_: None)
-    assert backup.run_restic("repo", "B2")[0]
+    assert backup.run_restic("repo", "Local")[0]
     forget = next(c for c in calls if "forget" in c)
     assert forget[forget.index("--tag") + 1] == "daily"
+    assert [forget[forget.index(flag) + 1] for flag in ("--keep-daily", "--keep-weekly", "--keep-monthly")] == ["14", "8", "12"]
+
+
+def test_dr_retention_is_tagged(monkeypatch):
+    """B2: only `daily` snapshots are forgotten, by snapshot id in the repository holding each, without --keep flags."""
+    host = "research-prod"
+    fake = FakeRestic({
+        "restic-20261221": [snap("a" * 64, "2026-12-30T01:00:00Z", host=host), snap("b" * 64, "2026-12-30T02:00:00Z", host=host),
+                            snap("e" * 64, "2026-12-30T03:00:00Z", tags=("hram-staging-set",), host=host)],
+        "restic-20270104": [snap("c" * 64, "2027-01-04T01:00:00Z", host=host), snap("d" * 64, "2027-01-04T02:00:00Z", host=host)],
+    }, now_iso="2027-01-05T03:00:00.000000000+00:00")
+    monkeypatch.setattr(subprocess, "run", fake.subprocess_run)
+    monkeypatch.setattr(backup, "run_cmd", fake.run_cmd)
+    monkeypatch.setattr(backup, "RESTIC_PASSWORD", "pw")
+    monkeypatch.setattr(backup, "DUMP_DIR", PurePosixPath("/srv/backups"))
+    monkeypatch.setattr(backup.os, "uname", lambda: types.SimpleNamespace(nodename=host), raising=False)
+    monkeypatch.setattr(backup, "require_b2_version", lambda *_: None)
+    assert backup.run_restic(DELIVERED, "B2", now=NOW)[0]
+    forgets = [(name, args) for name, args in fake.calls if "forget" in args[:2]]
+    assert forgets == [("restic-20261221", ["--quiet", "forget", "--prune", "--", "a" * 64]),
+                       ("restic-20270104", ["--quiet", "forget", "--prune", "--", "c" * 64])]
+    assert not any(arg.startswith("--keep-") or arg == "--tag" for _, args in forgets for arg in args)
+    assert any(s["id"] == "e" * 64 for s in fake.repos["restic-20261221"])  # the staging-set snapshot stays
 
 
 @pytest.mark.parametrize("code", [staging.SELECTOR_FAILURE, staging.EMPTY_SELECTION, staging.SIZE_EXCEEDED])
@@ -159,10 +210,41 @@ def test_restic_failure_and_timeout(monkeypatch, tmp_path, step, timeout):
         return fake_run(cmd, **kwargs)
 
     monkeypatch.setattr(staging.subprocess, "run", failing_run)
-    assert staging.backup(["docker"], "restic", "repo", "research-prod") == "snapshot_failure"
+    assert staging.backup(["docker"], "restic", DELIVERED, "research-prod", NOW) == "snapshot_failure"
     assert [cmd[1] for cmd, _ in calls if cmd[0] == "restic"] == (
-        ["backup"] if step == "backup" else ["backup", "forget"])
+        ["backup"] if step == "backup" else ["backup", "snapshots", "snapshots", "snapshots", "forget"])
     assert list(tmp_path.iterdir()) == []
+
+
+def test_an_unreadable_repository_forgets_nothing_and_fails_the_step(monkeypatch, capsys):
+    fake = staging_family()
+    fake.unreadable = {"restic-20261221"}
+    calls = install_commands(monkeypatch, restic=fake)
+    monkeypatch.setattr(staging, "safe_paths", lambda *_: True)
+    assert staging.backup(["docker"], "restic", DELIVERED, "research-prod", NOW) == staging.SNAPSHOT_FAILURE
+    assert [cmd[1] for cmd, _ in calls if cmd[0] == "restic"] == ["backup", "snapshots", "snapshots", "snapshots"]
+    assert "nothing forgotten" in capsys.readouterr().out
+
+
+def test_a_rotation_error_runs_no_restic_command_and_logs_no_repository_url(monkeypatch, capsys):
+    calls = install_commands(monkeypatch)
+    monkeypatch.setattr(staging, "safe_paths", lambda *_: True)
+    assert staging.backup(["docker"], "restic", "s3:https://key:secret@h/b/other", "research-prod", NOW) == staging.SNAPSHOT_FAILURE
+    out = capsys.readouterr().out
+    assert "must end with the path segment 'restic'" in out
+    assert not any(cmd[0] == "restic" for cmd, _ in calls)
+    assert "key:secret" not in out and "@h/b" not in out
+
+
+def test_a_missing_active_repository_fails_the_staging_backup_and_runs_no_forget(monkeypatch, tmp_path):
+    fake = FakeRestic({})  # the active repository does not exist, so `restic backup` fails
+    calls = install_commands(monkeypatch, restic=fake)
+    monkeypatch.setattr(staging, "safe_paths", lambda *_: True)
+    named_tempfile = staging.tempfile.NamedTemporaryFile
+    monkeypatch.setattr(staging.tempfile, "NamedTemporaryFile", lambda **kwargs: named_tempfile(dir=tmp_path, **kwargs))
+    assert staging.backup(["docker"], "restic", DELIVERED, "research-prod", NOW) == staging.SNAPSHOT_FAILURE
+    assert [cmd[1] for cmd, _ in calls if cmd[0] == "restic"] == ["backup"]
+    assert fake.commands("forget") == [] and fake.commands("init") == []
 
 
 @pytest.mark.parametrize("host,repository", [("other-host", "b2"), ("research-prod", None)])
@@ -202,7 +284,7 @@ def test_the_check_runs_in_the_container_and_never_touches_the_host_volume(monke
     lstats = []
     monkeypatch.setattr(staging.os, "lstat", lambda *a, **k: lstats.append(a) or (_ for _ in ()).throw(PermissionError()))
     monkeypatch.setattr(staging.os.path, "realpath", lambda *a, **k: lstats.append(a) or (_ for _ in ()).throw(PermissionError()))
-    result = staging.backup(["docker"], "restic", "repo", "research-prod")
+    result = staging.backup(["docker"], "restic", DELIVERED, "research-prod", NOW)
     assert result == "ok"
     assert lstats == []
     checks = [cmd for cmd, _ in calls if staging.CHECK_SCRIPT in cmd]
@@ -274,7 +356,7 @@ def test_host_path_guard(monkeypatch, tmp_path, capsys, case):
     run_check_for_real(monkeypatch, root)
     monkeypatch.setattr(staging, "selection", lambda _: ("backend-id", str(root),
                         ["infrastructure/build", "runs/run", "jobs", "scenarios", "data"]))
-    result = staging.backup(["docker"], "restic", "repo", "research-prod")
+    result = staging.backup(["docker"], "restic", DELIVERED, "research-prod", NOW)
     assert result == ("ok" if case == "clean" else staging.UNSAFE_PATH)
     assert bool([cmd for cmd, _ in calls if cmd[0] == "restic"]) == (case == "clean")
     assert bool([cmd for cmd, _ in calls if "du" in cmd]) == (case == "clean")

@@ -18,6 +18,7 @@ and invoked, is described in
 | `generate_paths.py`, `volume_selection.py` | Build the restic include list from Docker volumes and declared infrastructure paths |
 | `backup_volumes.json`, `backup_db_policy.json` | Declarations of which volumes and which databases are backed up |
 | `restic_version.py` | Enforces the minimum restic version for the off-site repository |
+| `restic_rotation.py` | Off-site repository rotation: the active repository `restic-<yyyymmdd>` per 14-day period from a fixed anchor, snapshot lookup across all repositories, retention (14 daily, 8 weekly, 12 monthly) computed across them |
 | `stack_recovery.py` | Host-wide exclusion and durable recovery state for application stacks |
 | `staging_set_snapshot.py` | Builds a tagged snapshot of a selected data set for staging (not for disaster recovery) |
 | `janitor.sh` | Docker clean-up and a disk usage report; it never prunes volumes |

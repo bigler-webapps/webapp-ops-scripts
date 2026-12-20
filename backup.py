@@ -20,8 +20,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import restic_rotation as rotation  # noqa: E402
 import volume_selection as vs  # noqa: E402
-from restic_version import ResticTooOld, require_b2_version
+from restic_version import ResticTooOld, require_b2_version  # noqa: E402
 
 # --- Environment / Config ---
 RESTIC_REPO_LOCAL = os.environ.get("RESTIC_REPO_LOCAL")
@@ -53,10 +54,10 @@ RESTIC_BIN = os.environ.get("RESTIC_BIN_OVERRIDE") or shutil.which("restic") or 
 B2_STALE_UNLOCK_ENABLED = True
 DEBUG = os.environ.get("DEBUG") == "1"
 
-# Retention policy
-KEEP_DAILY = "7"
-KEEP_WEEKLY = "4"
-KEEP_MONTHLY = "6"
+# Retention policy (the local repository; B2 applies the same values across its repositories)
+KEEP_DAILY = str(rotation.KEEP_DAILY)
+KEEP_WEEKLY = str(rotation.KEEP_WEEKLY)
+KEEP_MONTHLY = str(rotation.KEEP_MONTHLY)
 
 _SNAP_RE = re.compile(r"snapshot\s+([0-9a-f]{8,})\s+saved", re.IGNORECASE)
 
@@ -398,7 +399,55 @@ def restic_repo_ready(env: Dict[str, str], repo_name: str) -> None:
         fail(f"{repo_name}: restic init failed")
 
 
-def run_restic(repo_url: Optional[str], repo_name: str, *, unlock_stale: bool = False) -> Tuple[bool, Optional[str]]:
+def b2_repo_ready(env: Dict[str, str]) -> None:
+    """Make the active B2 repository ready: `init` only when it definitely does not exist.
+
+    An unreadable repository (credentials, network, lock, timeout) is never initialised, and
+    an existing one never is again, so each period repository is initialised exactly once, by
+    the first backup of its period.
+    """
+    read = rotation.read_repository(RESTIC_BIN, env["RESTIC_REPOSITORY"], os.environ)
+    if read.status == rotation.UNREADABLE:
+        fail(f"B2: repository {read.name} cannot be read ({read.detail or 'no detail'}); not initialising it")
+    if read.status == rotation.MISSING:
+        log(f"B2: repository {read.name} does not exist, initialising it for this period")
+        ok_init, _, _ = run_cmd([RESTIC_BIN, "init"], env=env)
+        if not ok_init:
+            fail(f"B2: restic init failed for {read.name}")
+        return
+    if B2_STALE_UNLOCK_ENABLED:
+        run_cmd([RESTIC_BIN, "unlock"], env=env)
+
+
+def b2_retention(delivered_url: str, now: datetime.datetime) -> bool:
+    """Forget and prune what 14/8/12 over ALL repositories of this host does not keep.
+
+    Fails closed: when any candidate repository cannot be read nothing is forgotten, and the
+    step reports failure like a failed `forget`. Each repository is touched only for the
+    snapshot ids it holds that are not kept.
+    """
+    reads = rotation.read_candidates(RESTIC_BIN, delivered_url, os.environ, now)
+    try:
+        plan = rotation.forget_plan(reads)
+    except rotation.RotationError as exc:
+        log(f"B2: retention skipped, nothing forgotten ({exc})")
+        return False
+    ok_all = True
+    for name, snapshot_ids in plan.items():
+        env = {"RESTIC_REPOSITORY": rotation.repository_url(delivered_url, name)}
+        ok_f, _, _ = run_cmd([RESTIC_BIN, "--quiet", "forget", "--prune", "--"] + snapshot_ids, env=env)
+        if ok_f:
+            log(f"B2: {name}: forgot {len(snapshot_ids)} snapshot(s)")
+        else:
+            log(f"B2: {name}: forget failed")
+            ok_all = False
+    return ok_all
+
+
+def run_restic(
+    repo_url: Optional[str], repo_name: str, *, unlock_stale: bool = False,
+    now: Optional[datetime.datetime] = None,
+) -> Tuple[bool, Optional[str]]:
     if not repo_url:
         log(f"{repo_name}: SKIP (no repo url)")
         return True, None
@@ -406,17 +455,23 @@ def run_restic(repo_url: Optional[str], repo_name: str, *, unlock_stale: bool = 
     if not RESTIC_PASSWORD:
         fail(f"{repo_name}: RESTIC_PASSWORD missing")
 
-    env = {"RESTIC_REPOSITORY": repo_url}
-
-    if repo_name == "B2":
+    rotated = repo_name == "B2"
+    if rotated:
         try:
             require_b2_version(RESTIC_BIN)
         except ResticTooOld as exc:
             fail(str(exc))
-        if B2_STALE_UNLOCK_ENABLED:
-            run_cmd([RESTIC_BIN, "unlock"], env=env)
-
-    restic_repo_ready(env, repo_name)
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        try:
+            active_url = rotation.active_repository_url(repo_url, now)
+        except rotation.RotationError as exc:
+            fail(f"B2: {exc}")
+        env = {"RESTIC_REPOSITORY": active_url}
+        log(f"B2: repository {rotation.name_of(active_url)}")
+        b2_repo_ready(env)
+    else:
+        env = {"RESTIC_REPOSITORY": repo_url}
+        restic_repo_ready(env, repo_name)
 
     # Clear stale locks left by an interrupted prior run (the 2026-07-12
     # contact-prod incident: a crashed restic left a lock that blocked
@@ -452,22 +507,24 @@ def run_restic(repo_url: Optional[str], repo_name: str, *, unlock_stale: bool = 
 
     log(f"{repo_name}: backup OK (snapshot={snap_id or 'unknown'})")
 
-    forget_cmd = [
-        RESTIC_BIN,
-        "--quiet",
-        "forget",
-        "--prune",
-        "--tag",
-        "daily",
-        "--keep-daily",
-        KEEP_DAILY,
-        "--keep-weekly",
-        KEEP_WEEKLY,
-        "--keep-monthly",
-        KEEP_MONTHLY,
-    ]
-
-    ok_p, _, _ = run_cmd(forget_cmd, env=env)
+    if rotated:
+        ok_p = b2_retention(repo_url, now)
+    else:
+        forget_cmd = [
+            RESTIC_BIN,
+            "--quiet",
+            "forget",
+            "--prune",
+            "--tag",
+            "daily",
+            "--keep-daily",
+            KEEP_DAILY,
+            "--keep-weekly",
+            KEEP_WEEKLY,
+            "--keep-monthly",
+            KEEP_MONTHLY,
+        ]
+        ok_p, _, _ = run_cmd(forget_cmd, env=env)
     if not ok_p:
         return False, snap_id
 
@@ -525,8 +582,10 @@ def main() -> None:
     generate_paths_file()
     dump_filenames = perform_db_dumps()
 
+    # One instant for the whole run: the B2 backup and the staging-set snapshot must agree on the period.
+    run_started = datetime.datetime.now(datetime.timezone.utc)
     ok_local, snap_local = run_restic(RESTIC_REPO_LOCAL, "Local", unlock_stale=True)
-    ok_b2, snap_b2 = run_restic(RESTIC_REPO_B2, "B2")
+    ok_b2, snap_b2 = run_restic(RESTIC_REPO_B2, "B2", now=run_started)
 
     record_b2_snapshot(snap_b2)
     if snap_b2:
@@ -550,7 +609,7 @@ def main() -> None:
         except ImportError:
             code = "snapshot_failure"
         else:
-            code = staging_set.backup(DOCKER_CMD, RESTIC_BIN, RESTIC_REPO_B2, os.uname().nodename)
+            code = staging_set.backup(DOCKER_CMD, RESTIC_BIN, RESTIC_REPO_B2, os.uname().nodename, run_started)
         log(f"STAGING_SET={code}")
 
     log(

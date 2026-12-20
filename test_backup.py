@@ -18,38 +18,41 @@ sys.path.insert(0, str(Path(__file__).parent))
 import backup  # noqa: E402
 import verify_backup as vb  # noqa: E402
 import restic_version  # noqa: E402
+from restic_fake import FakeRestic, snap  # noqa: E402
+
+
+DELIVERED = "s3:https://s3.example.test/bucket-202612/restic"
+NOW = datetime(2027, 1, 5, 3, 0, tzinfo=timezone.utc)  # period start 2027-01-04: active repository restic-20270104
 
 
 def _b2_commands(monkeypatch, enabled=None):
-    calls = []
-    def version(cmd, **kwargs):
-        calls.append((cmd, None))
-        return types.SimpleNamespace(returncode=0, stdout="restic 0.16.4")
-    def run(cmd, env=None, **kwargs):
-        calls.append((cmd, env["RESTIC_REPOSITORY"]))
-        return True, "snapshot abc12345 saved", ""
+    fake = FakeRestic({"restic-20270104": []})
+    floor_checks = []  # number of repository commands that had run when the version floor ran
+
+    def run(cmd, **kwargs):
+        if list(cmd[1:]) == ["version"]:
+            floor_checks.append(len(fake.calls))
+        return fake.subprocess_run(cmd, **kwargs)
+
     restic_version.require_b2_version.cache_clear()
-    monkeypatch.setattr(subprocess, "run", version)
-    monkeypatch.setattr(backup, "run_cmd", run)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(backup, "run_cmd", fake.run_cmd)
     monkeypatch.setattr(backup, "RESTIC_PASSWORD", "x")
     if enabled is not None:
         monkeypatch.setattr(backup, "B2_STALE_UNLOCK_ENABLED", enabled)
     monkeypatch.setattr(backup.os, "uname", lambda: types.SimpleNamespace(nodename="test"), raising=False)
-    backup.run_restic("s3:repo", "B2")
+    backup.run_restic(DELIVERED, "B2", now=NOW)
     restic_version.require_b2_version.cache_clear()
-    assert calls[0] == ([backup.RESTIC_BIN, "version"], None)
-    first_repo = next(i for i, (cmd, repo) in enumerate(calls)
-                      if repo == "s3:repo" or "s3:repo" in cmd or "snapshots" in cmd or "init" in cmd)
-    assert first_repo > 0
-    assert all("--remove" + "-all" not in cmd for cmd, _ in calls)
-    return [cmd[1:] for cmd, repo in calls if repo == "s3:repo"]
+    assert floor_checks == [0] and fake.calls  # the floor ran once, before any repository command
+    assert all("--remove" + "-all" not in args for _, args in fake.calls)
+    return [args for name, args in fake.calls if name == "restic-20270104"]
 
 
 def test_b2_unlock_enabled_by_default(monkeypatch):
     assert backup.B2_STALE_UNLOCK_ENABLED is True
     commands = _b2_commands(monkeypatch)
-    assert commands[0] == ["unlock"]
     assert commands.count(["unlock"]) == 1
+    assert commands.index(["unlock"]) < next(i for i, args in enumerate(commands) if "backup" in args)
 
 
 def test_b2_unlock_skipped_when_switched_off(monkeypatch):
@@ -129,7 +132,7 @@ def _run_verification(monkeypatch, files, snapshot_time):
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [str(path) for path in files])
     monkeypatch.setattr(
@@ -205,28 +208,27 @@ def test_run_restic_preserves_snapshot_id_when_retention_fails(monkeypatch):
     # --prune then hits another target's live lock on the shared B2 repo.
     # run_restic must still report the snapshot id it already created --
     # losing it here is what let the marker go stale on a retention failure.
-    calls = []
+    # Two snapshots of one day: the older one is not kept, so retention has something to forget.
+    fake = FakeRestic({"restic-20270104": [snap("a" * 64, "2027-01-04T01:00:00Z"), snap("b" * 64, "2027-01-04T02:00:00Z")]})
 
     def fake_run_cmd(cmd, env=None, cwd=None, show_on_success=False):
-        calls.append(cmd)
-        if "backup" in cmd:
-            return True, "snapshot abc12345 saved", ""
         if "forget" in cmd:
             return False, "", (
                 "unable to create lock in backend: repository is already "
                 "locked by PID 699822 on research-prod by deploy"
             )
-        return True, "", ""  # snapshots (repo-ready check)
+        return fake.run_cmd(cmd, env=env)
 
+    monkeypatch.setattr(subprocess, "run", fake.subprocess_run)
     monkeypatch.setattr(backup, "run_cmd", fake_run_cmd)
     monkeypatch.setattr(backup, "require_b2_version", lambda binary: None)
     monkeypatch.setattr(backup, "RESTIC_PASSWORD", "x")
     monkeypatch.setattr(backup.os, "uname", lambda: types.SimpleNamespace(nodename="test-host"), raising=False)
 
-    ok, snap_id = backup.run_restic("s3:example/repo", "B2")
+    ok, snap_id = backup.run_restic(DELIVERED, "B2", now=NOW)
 
     assert ok is False
-    assert snap_id == "abc12345"
+    assert snap_id == "00000001"
 
 
 def test_record_b2_snapshot_writes_marker_and_prints_greppable_line(tmp_path, monkeypatch, capsys):
@@ -283,7 +285,7 @@ def test_main_records_marker_before_the_retention_failure_exit(monkeypatch, tmp_
     monkeypatch.setattr(backup, "LAST_RUN_DUMPS_FILE", dump_marker)
     monkeypatch.setattr(backup, "perform_db_dumps", lambda: ["run.sql.gz"])
 
-    def fake_run_restic(repo_url, repo_name, *, unlock_stale=False):
+    def fake_run_restic(repo_url, repo_name, *, unlock_stale=False, now=None):
         if repo_name == "Local":
             return True, "local0001"
         return False, "b2snap001"  # B2 backup succeeded, retention failed
@@ -313,7 +315,7 @@ def test_dump_manifest_is_not_updated_when_b2_snapshot_creation_fails_entirely(m
     monkeypatch.setattr(backup, "generate_paths_file", lambda: None)
     monkeypatch.setattr(backup, "perform_db_dumps", lambda: ["this_run.sql.gz"])
 
-    def fake_run_restic(repo_url, repo_name, *, unlock_stale=False):
+    def fake_run_restic(repo_url, repo_name, *, unlock_stale=False, now=None):
         if repo_name == "Local":
             return True, "local0001"
         return False, None  # B2 backup failed outright -- no snapshot was created at all

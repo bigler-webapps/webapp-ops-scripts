@@ -4,6 +4,7 @@ The receiver (webapp-management, ops_backup_receiver) matches `STAGING_SET=([a-z
 with a suffix such as ` bytes=n` journals as `absent`. The literals below mirror receiver.py; where the sibling checkout
 exists, they are also compared with the receiver's own source so a drift on either side fails here.
 """
+import datetime
 import json
 import re
 import subprocess
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import pytest
 import staging_set_snapshot as staging
+
+NOW = datetime.datetime(2027, 1, 5, 3, 0, tzinfo=datetime.timezone.utc)
 
 PATTERN = rb"^\[[0-9:]{8}\] STAGING_SET=([a-z_]{1,32})$"
 CODES = {"ok", "empty_selection", "unsafe_path", "size_exceeded", "selector_failure", "snapshot_failure"}
@@ -31,6 +34,8 @@ def run_backup(monkeypatch, *, size=123, failure=None, names=("x",), safe=True):
     def fake_run(cmd, **kwargs):
         if failure == "restic" and cmd[0] == "restic":
             return types.SimpleNamespace(stdout="", returncode=1)
+        if cmd[0] == "restic":
+            return types.SimpleNamespace(stdout="[]" if cmd[1] == "snapshots" else "", stderr="", returncode=0)
         if "ps" in cmd:
             out = "backend-id"
         elif "inspect" in cmd:
@@ -47,7 +52,7 @@ def run_backup(monkeypatch, *, size=123, failure=None, names=("x",), safe=True):
 
     monkeypatch.setattr(staging.subprocess, "run", fake_run)
     monkeypatch.setattr(staging, "safe_paths", lambda *_: safe)
-    return staging.backup(["docker"], "restic", "repo", "research-prod")
+    return staging.backup(["docker"], "restic", "s3:https://s3.example.test/bucket-202612/restic", "research-prod", NOW)
 
 
 def test_every_code_the_module_defines_matches_the_receiver_pattern_and_set():

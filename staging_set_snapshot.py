@@ -4,14 +4,19 @@ This snapshot is for staging, not disaster recovery.
 unsafe_path indicates a missing, symlinked, or escaping path, checked inside the backend container.
 """
 
+import datetime
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import restic_rotation as rotation  # noqa: E402
 
 TAG = "hram-staging-set"
-KEEP_LAST = "3"
 MAX_BYTES = 10_000_000_000
 TIMEOUT_SECONDS = 120
 BACKUP_TIMEOUT_SECONDS = 3600
@@ -94,7 +99,31 @@ def safe_paths(docker, container, relative):
     return True
 
 
-def backup(docker, restic, repository, host):
+def retain(restic, repository, env, now, host):
+    """Keep the newest three staging-set snapshots of the host over the whole repository family.
+
+    The candidates are read like backup.py reads them; each surplus snapshot is forgotten by id in the
+    repository that holds it. Fails closed: an unreadable candidate forgets nothing. False on any failure.
+    """
+    reads = rotation.read_candidates(restic, repository, env, now, host=host)
+    try:
+        plan = rotation.staging_forget_plan(reads, host)
+    except rotation.RotationError as exc:
+        print(f"staging set: retention skipped, nothing forgotten ({exc})")
+        return False
+    ok = True
+    for name, snapshot_ids in plan.items():
+        forget_env = dict(env, RESTIC_REPOSITORY=rotation.repository_url(repository, name))
+        result = subprocess.run([restic, "forget", "--prune", "--"] + snapshot_ids, env=forget_env,
+                                capture_output=True, text=True, timeout=FORGET_TIMEOUT_SECONDS)
+        if result.returncode:
+            print(f"staging set: {name}: forget failed")
+            ok = False
+    return ok
+
+
+def backup(docker, restic, repository, host, now=None):
+    """Snapshot the staging set into the ACTIVE repository derived from the delivered URL and `now` (UTC)."""
     try:
         selected = selection(docker)
         if selected is None:
@@ -114,7 +143,12 @@ def backup(docker, restic, repository, host):
         return SELECTOR_FAILURE
 
     env = os.environ.copy()
-    env["RESTIC_REPOSITORY"] = repository
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    try:
+        env["RESTIC_REPOSITORY"] = rotation.active_repository_url(repository, now)
+    except rotation.RotationError as exc:
+        print(f"staging set: {exc}")
+        return SNAPSHOT_FAILURE
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n") as path_file:
             # --files-from-raw reads NUL-separated names; a newline would be part of the name.
@@ -125,10 +159,7 @@ def backup(docker, restic, repository, host):
                                     timeout=BACKUP_TIMEOUT_SECONDS)
         if result.returncode:
             return SNAPSHOT_FAILURE
-        result = subprocess.run([restic, "forget", "--prune", "--host", host, "--tag", TAG,
-                                 "--group-by", "host,tag", "--keep-last", KEEP_LAST],
-                                env=env, capture_output=True, text=True, timeout=FORGET_TIMEOUT_SECONDS)
-        if result.returncode:
+        if not retain(restic, repository, env, now, host):
             return SNAPSHOT_FAILURE
     except (OSError, subprocess.SubprocessError):
         return SNAPSHOT_FAILURE

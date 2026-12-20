@@ -130,7 +130,7 @@ def test_snapshot_with_only_legacy_formats_selects_both(monkeypatch):
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: files)
     monkeypatch.setattr(
@@ -157,7 +157,7 @@ def test_manifest_named_dump_outside_old_window_is_verified(monkeypatch):
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [stale_file])
     monkeypatch.setattr(
@@ -191,7 +191,7 @@ def test_mixed_snapshot_verifies_only_the_fresh_dump_not_the_stale_one(monkeypat
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [fresh_file, stale_file])
     monkeypatch.setattr(
@@ -226,7 +226,7 @@ def test_no_matching_dumps_still_exits_non_zero(monkeypatch):
     monkeypatch.setattr(vb, "read_snapshot_id_file", lambda path: "snap123")
     monkeypatch.setattr(
         vb, "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", "2026-08-17T03:19:27+00:00"),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", "2026-08-17T03:19:27+00:00"),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [])
 
@@ -250,7 +250,7 @@ def test_current_run_verifies_every_manifest_dump_even_outside_old_window(monkey
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [old_dump, recent_dump])
     monkeypatch.setattr(
@@ -279,7 +279,7 @@ def test_manifest_dump_thirty_minutes_before_snapshot_is_verified(monkeypatch, t
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [dump])
     monkeypatch.setattr(vb, "verify_gzip_stream_from_restic", lambda env, snapshot_id, path: verified.append(path))
@@ -304,7 +304,7 @@ def test_manifest_dump_missing_from_snapshot_fails_and_names_it(monkeypatch, tmp
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [present])
 
@@ -329,7 +329,7 @@ def test_previous_run_dump_in_snapshot_is_excluded(monkeypatch, tmp_path):
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [previous, current])
     monkeypatch.setattr(vb, "verify_gzip_stream_from_restic", lambda env, snapshot_id, path: verified.append(path))
@@ -356,7 +356,7 @@ def test_missing_manifest_fails_without_time_window_fallback(monkeypatch, tmp_pa
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [dump])
     monkeypatch.setattr(
@@ -394,7 +394,7 @@ def test_unreadable_manifest_fails_closed(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [dump])
     verified = []
@@ -425,7 +425,7 @@ def test_manifest_from_different_run_fails_and_names_old_dump(monkeypatch, tmp_p
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [current_dump])
 
@@ -448,7 +448,7 @@ def test_manifest_named_corrupt_dump_still_fails_gzip_check(monkeypatch, tmp_pat
     monkeypatch.setattr(
         vb,
         "get_target_snapshot",
-        lambda env, host, explicit_id: ("snap123", snapshot_time.isoformat()),
+        lambda env, host, explicit_id, repository_name=None: ("snap123", snapshot_time.isoformat()),
     )
     monkeypatch.setattr(vb, "list_sql_gz_files", lambda env, snapshot_id: [dump])
     monkeypatch.setattr(
