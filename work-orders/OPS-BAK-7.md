@@ -151,6 +151,7 @@ To be filled by the Orchestrator. Stage 1 and stage 2 are separate landings unde
 
 Gate #1 approved by the operator 2026-12-10 (click in session local_1e5f212a-77db-4423-a507-983adf826bc4), with one decision: stage 1 lands without waiting for 7 measured nights before the change; the before-baseline is an estimate (dump sizes plus the nightly runs since 2026-12-08 excluding the first full upload). Part A scope point 2 updated accordingly. Stage 2 still starts only after the 7 measured nights after the change are recorded.
 Operator decision 2026-12-20: the stage 1 after-measurement consists of B2 bucket growth over 10 nights; restic "Added to the repository" per night is not required (scope point 2), because no diagnose and no console shows it (Infra Expertenchat local_352c82ad, answer "Ja, genügt"). The measurement is recorded; stage 2 may start.
+Operator decision 2026-12-22 (Infra Expertenchat local_352c82ad, answer "Heute alle vier"): roll out stage 2 with WM-SEC-46 this evening on ops and on all four production hosts, before the 01:00 UTC window. The Infra Expertenchat adds: ops consumers first, then one host at a time, each followed by an on-demand backup; stop at the first failure.
 
 ## Completion
 
