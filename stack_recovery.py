@@ -84,6 +84,36 @@ def _reset_lock_tracking_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_lock_tracking_after_fork)
+
+
+@contextlib.contextmanager
+def interrupts_held():
+    """Ignore SIGINT, SIGHUP and SIGTERM while a recovery step runs; the earlier dispositions come back afterwards.
+
+    Recovery children started meanwhile get a session of their own: a client that handles these signals itself would
+    otherwise still die from a Ctrl-C sent to the terminal's process group. SIGKILL still ends a hanging process.
+    """
+    held_before = getattr(_local, "interrupts_held", False)
+    previous = []
+    try:
+        for name in ("SIGINT", "SIGHUP", "SIGTERM"):
+            number = getattr(signal, name, None)
+            if number is None:
+                continue
+            with contextlib.suppress(ValueError):  # only the main thread can change dispositions
+                previous.append((number, signal.signal(number, signal.SIG_IGN)))
+        _local.interrupts_held = True
+        yield
+    finally:
+        _local.interrupts_held = held_before
+        for number, handler in reversed(previous):
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+def _child_session() -> dict:
+    return {"start_new_session": True} if getattr(_local, "interrupts_held", False) else {}
+
+
 # WM-INF-129: the cutover journal kept in the recovery record. `state` is "running" from the first change of the active data until
 # the new state is verified, "rolling_back"/"rollback_failed" while the last verified state is restored. An unresolved state is rolled
 # back before anything else happens to the application.
@@ -299,7 +329,7 @@ class _ContainerStartWatcher:
              "--filter", f"label=com.docker.compose.project={project}",
              "--filter", "type=container", "--filter", "event=create", "--filter", "event=start",
              "--format", '{{.TimeNano}}|{{.Actor.ID}}|{{.Actor.Attributes.name}}|{{index .Actor.Attributes "com.docker.compose.service"}}|{{index .Actor.Attributes "com.docker.compose.oneoff"}}'],
-            stdout=self.output, stderr=subprocess.DEVNULL, text=True,
+            stdout=self.output, stderr=subprocess.DEVNULL, text=True, **_child_session(),
         )
 
     def unexpected(self, allowed_ids: set[str]) -> list[str]:
@@ -904,6 +934,7 @@ class RecoveryTransaction:
         self.reconcile_only = False
         self.already_completed = False
         self.pending_rollback = False
+        self.unverified_data = False
         self.leftover_cutover: dict[str, Any] | None = None
         self._previous_handler = None
         self._entered = False
@@ -917,7 +948,7 @@ class RecoveryTransaction:
         if self.runner is not subprocess.run:
             return self.runner(command, capture_output=True, text=True, check=check)
         proc = subprocess.Popen(command, pass_fds=(self.fd,), stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+                                stderr=subprocess.PIPE, text=True, **_child_session())
         stdout, stderr = proc.communicate()
         result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
         if check and result.returncode:
@@ -1044,6 +1075,11 @@ class RecoveryTransaction:
                                      and not previous_cutover.get("database_previous_dropped") else None)
             self.pending_rollback = bool(isinstance(carried_cutover, dict)
                                          and carried_cutover.get("state") in CUTOVER_UNRESOLVED)
+            # The data found now is not a verified state when an earlier recovery changed it and never finished. Sticky in the record
+            # until a completion. An unresolved cutover puts back what it found, so only its own mark counts, not its phases.
+            unfinished = old if old and old.get("status") != "completed" else {}
+            self.unverified_data = bool(unfinished.get("data_unverified") or (
+                not self.pending_rollback and unfinished.get("database", "not_attempted") != "not_attempted"))
             if old and (self.reconcile_only or superseding or self.pending_rollback):
                 previous = {item.get("service"): item for item in old.get("services", [])}
                 current = {item.get("service"): item for item in self.services}
@@ -1082,6 +1118,8 @@ class RecoveryTransaction:
             }
             if old and "closure_provenance" in old:
                 self.record["closure_provenance"] = old["closure_provenance"]
+            if self.unverified_data:
+                self.record["data_unverified"] = True
             if len(self.record["repair_ids"]) > 100:
                 raise RecoveryError("too many repair IDs in one recovery record")
             _write_startup_gate(self.project, "blocked", self.record, self.state_root)
@@ -1142,7 +1180,7 @@ class RecoveryTransaction:
         kwargs.setdefault("stdout", subprocess.DEVNULL)
         kwargs.setdefault("stderr", subprocess.DEVNULL)
         command = [self.docker, "exec", *args[:1], container_id, "psql", *args[1:]] if args[:1] == ("-i",) else [self.docker, "exec", container_id, "psql", *args]
-        return subprocess.Popen(command, pass_fds=(self.fd,), **kwargs)
+        return subprocess.Popen(command, pass_fds=(self.fd,), **kwargs, **_child_session())
 
     def run_migrations(self, *, stdout=None, check_only: bool = False):
         """Run migrations in a one-shot compose container while normal backend stays stopped."""
@@ -1297,11 +1335,14 @@ class RecoveryTransaction:
         self.update_cutover(state="running", started_at=int(time.time()))
 
     def rollback_cutover(self, undo, *, failed_phase: str = "unknown", check_backend_http: bool = True,
-                         check_public_root: bool = False) -> dict[str, Any]:
+                         check_public_root: bool = False, keep_blocked: bool = False) -> dict[str, Any]:
         """Restore the last verified state and finish the transaction as a failed refresh with its availability restored.
 
         `undo` must be idempotent: it is repeated after an interruption. If it raises, the cutover stays `rollback_failed`, the startup
         gate stays blocked and the next entry repeats it.
+
+        `keep_blocked` is for a cutover whose previous data was not verified either: `undo` puts it back, but the application is
+        not started and the recovery stays outstanding.
         """
         if self.record is None:
             raise RecoveryError("no active recovery record")
@@ -1313,6 +1354,9 @@ class RecoveryTransaction:
             with contextlib.suppress(Exception):
                 self.update_cutover(state="rollback_failed")
             raise
+        if keep_blocked:
+            self.update_cutover(state="rolled_back")
+            return self.record
         # The data is back, the application is not yet verified on it: still unresolved, so an interruption or a failing verification
         # is picked up (and repeated) by the next entry. `complete(after_rollback=True)` records `rolled_back` with its final write.
         self.update_cutover(state="restored")
@@ -1320,6 +1364,18 @@ class RecoveryTransaction:
         self._record_failed_repair()
         return self.complete(after_rollback=True, check_backend_http=check_backend_http,
                              check_public_root=check_public_root)
+
+    def stop_recovery_containers(self) -> None:
+        """Stop the project's one-off containers: an interrupted migration can outlive its client and still write."""
+        def running() -> list[str]:
+            result = self._docker("ps", "-q", "-f", f"label=com.docker.compose.project={self.project}",
+                                  "-f", "label=com.docker.compose.oneoff=True")
+            return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+        ids = running()
+        # A `--rm` container can finish and be gone before the stop reaches it: only one that still runs is a failure.
+        if ids and self._docker("stop", *ids, check=False).returncode and running():
+            raise RecoveryError("a recovery container could not be stopped")
 
     def _quiesce_application(self) -> None:
         """Re-establish the barrier after a failed cutover: no service runs, none restarts on its own, the gate is blocked, and the start

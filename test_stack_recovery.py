@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -74,6 +75,48 @@ class FakeDocker:
                     self.items[cid]["State"]["StartedAt"] = "2026-10-27T10:01:00Z"
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+@pytest.mark.parametrize("found", ["aaa\nbbb\n", ""])
+def test_only_the_running_one_off_containers_of_the_project_are_stopped(found):
+    calls = []
+
+    def docker(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, found if command[1] == "ps" else "", "")
+
+    recovery.RecoveryTransaction("demo_staging", "demo", "run-1", "manual", runner=docker).stop_recovery_containers()
+    listing = ["docker", "ps", "-q", "-f", "label=com.docker.compose.project=demo_staging",
+               "-f", "label=com.docker.compose.oneoff=True"]
+    assert calls == ([listing, ["docker", "stop", "aaa", "bbb"]] if found else [listing])
+
+
+@pytest.mark.parametrize("still_running", ["", "bbb\n"])
+def test_a_failed_stop_counts_only_while_a_one_off_container_still_runs(still_running):
+    listings = iter(["aaa\nbbb\n", still_running])
+
+    def docker(command, **kwargs):
+        if command[1] == "ps":
+            return subprocess.CompletedProcess(command, 0, next(listings), "")
+        return subprocess.CompletedProcess(command, 1, "", "No such container")
+
+    tx = recovery.RecoveryTransaction("demo_staging", "demo", "run-1", "manual", runner=docker)
+    with pytest.raises(recovery.RecoveryError) if still_running else contextlib.nullcontext():
+        tx.stop_recovery_containers()
+
+
+def test_children_started_while_interrupts_are_held_leave_the_terminal_session(monkeypatch):
+    started = []
+    monkeypatch.setattr(recovery.subprocess, "Popen", lambda command, **kwargs: started.append(kwargs))
+    tx = recovery.RecoveryTransaction("demo_staging", "demo", "run-1", "manual")
+    tx.fd = 0
+    before = signal.getsignal(signal.SIGINT)
+    with recovery.interrupts_held():
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        tx.exec_psql("db-0001", "-c", "SELECT 1;")
+    tx.exec_psql("db-0001", "-c", "SELECT 1;")
+    assert signal.getsignal(signal.SIGINT) == before
+    assert [kwargs.get("start_new_session", False) for kwargs in started] == [True, False]
 
 
 @pytest.mark.skipif(recovery.fcntl is None, reason="Linux flock is required")

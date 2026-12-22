@@ -181,6 +181,41 @@ def test_the_previous_copy_is_discarded_after_a_verified_cutover(monkeypatch):
     restore.discard_previous_database(tx, CONTAINER, USER, PREV)  # repeatable
 
 
+def test_removing_an_older_copy_does_not_mark_the_current_cutovers_copy_as_dropped():
+    older = "app_db__prev_ba9876543210"
+    postgres = FakePostgres({DB, PREV, older, "postgres"})
+    tx = FakeTx(postgres)
+    tx.record["cutover"] = {"database_previous": PREV}
+    restore.discard_previous_database(tx, CONTAINER, USER, older, DB)
+    assert postgres.databases == {DB, PREV, "postgres"}
+    assert tx.record["cutover"] == {"database_previous": PREV}
+
+
+DF_HEADER = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+
+
+def fake_df(monkeypatch, returncode, stdout):
+    monkeypatch.setattr(restore.subprocess, "run",
+                        lambda command, **kwargs: subprocess.CompletedProcess(command, returncode, stdout, ""))
+
+
+def test_free_space_is_read_from_df_in_kib_and_returned_in_bytes(monkeypatch):
+    fake_df(monkeypatch, 0, DF_HEADER + "/dev/sda1 1000 400 600 40% /var/lib/postgresql/data\n")
+    assert restore.database_free_bytes(CONTAINER) == 600 * 1024
+
+
+@pytest.mark.parametrize("returncode,stdout", [
+    (1, DF_HEADER + "/dev/sda1 1000 400 600 40% /data\n"),
+    (0, ""),
+    (0, DF_HEADER + "/dev/sda1 1000 400\n"),
+    (0, DF_HEADER + "/dev/sda1 1000 400 - 40% /data\n"),
+])
+def test_unreadable_free_space_is_an_error(monkeypatch, returncode, stdout):
+    fake_df(monkeypatch, returncode, stdout)
+    with pytest.raises(RuntimeError, match="could not be determined"):
+        restore.database_free_bytes(CONTAINER)
+
+
 def test_database_names_are_validated_before_they_reach_sql():
     postgres = FakePostgres({DB})
     tx = FakeTx(postgres)

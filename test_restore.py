@@ -294,6 +294,7 @@ def restore_flow(tmp_path, monkeypatch):
         def __init__(self, project, app, operation, source, **options):
             self.options = options
             self.already_completed = False
+            self.pending_rollback = False
             self.record = {"project": project, "app": app, "source": source,
                            "operation_id": operation, "status": "recovery-required"}
             instances.append(self)
@@ -473,9 +474,12 @@ def test_wm_inf_112_staging_import_waits_45_minutes_for_the_recovery_lock(restor
 
 
 @pytest.mark.parametrize("target_env", ["production", "prod"])
-def test_wm_inf_112_other_import_targets_keep_the_default_lock_wait(restore_flow, target_env):
+def test_wm_inf_112_other_import_targets_keep_the_default_lock_wait(restore_flow, monkeypatch, target_env):
     events, instances, active, args = restore_flow
     args.target_env = target_env
+    # The kept-copy path has its own suite; the override keeps this one on the plain transaction.
+    args.without_kept_copy = True
+    monkeypatch.setattr(restore, "discard_older_copies", lambda *a, **kw: None)
     assert restore.mode_import_only(args) == 0
     assert "lock_timeout" not in instances[0].options
 

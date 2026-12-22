@@ -6,6 +6,7 @@ Run: pytest test_backup.py
 import sys
 import types
 import io
+import json
 import os
 import re
 import subprocess
@@ -118,6 +119,37 @@ def _perform_mock_dumps(monkeypatch, tmp_path, targets, run_start, completion_ti
     monkeypatch.setattr(backup, "run_cmd", fake_run_cmd)
     dump_names = backup.perform_db_dumps()
     return sorted(tmp_path.glob("*.sql.gz")), gzip_checks, dump_names
+
+
+def test_the_daily_dump_takes_the_labelled_database_and_never_a_kept_copy_of_a_restore(monkeypatch, tmp_path):
+    # A production restore leaves `<db>__prev_<digest>` beside the live database until the next one.
+    container = {"Id": "a" * 64, "Name": "/app_production-db-1",
+                 "Config": {"Labels": {"backup.pg.user": "app", "backup.pg.db": "app_db"}}}
+    commands = []
+
+    def run(cmd, **kwargs):
+        commands.append(cmd)
+        out = {"ps": "a" * 12 + "\n", "inspect": json.dumps([container])}.get(cmd[1], "") if cmd[0] == "docker" else ""
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    class Dump:
+        def __init__(self, cmd, **kwargs):
+            commands.append(cmd)
+            self.stdout = io.BytesIO(b"database dump")
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(backup, "DUMP_DIR", tmp_path)
+    monkeypatch.setattr(backup, "DOCKER_CMD", ["docker"])
+    monkeypatch.setattr(backup.os, "chmod", lambda path, mode: None)
+    monkeypatch.setattr(backup.subprocess, "run", run)
+    monkeypatch.setattr(backup.subprocess, "Popen", Dump)
+    monkeypatch.setattr(backup, "run_cmd", lambda cmd, **kwargs: (True, "", ""))
+
+    assert len(backup.perform_db_dumps()) == 1
+    in_the_database_container = [cmd for cmd in commands if cmd[:2] == ["docker", "exec"]]
+    assert in_the_database_container == [["docker", "exec", "-i", "a" * 12, "pg_dump", "-U", "app", "app_db"]]
 
 
 def _run_verification(monkeypatch, files, snapshot_time):

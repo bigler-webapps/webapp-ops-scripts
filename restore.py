@@ -4,6 +4,7 @@ import sys
 import json
 import hashlib
 import argparse
+import gzip
 import re
 import subprocess
 import shutil
@@ -43,6 +44,10 @@ STAGING_LOCK_TIMEOUT_SECONDS = 45 * 60.0
 # Must equal the text stack_recovery raises when its lock wait runs out.
 LOCK_TIMEOUT_MESSAGE = "timed out waiting for destination recovery lock"
 STAGING_ENV_NAMES = ("staging", "stage")
+# Only these targets keep the live database while the new one is imported; staging data is a nightly copy.
+PRODUCTION_ENV_NAMES = ("production", "prod")
+CAPACITY_DECLINE_REASON = "insufficient_capacity"
+WITHOUT_KEPT_COPY_FLAG = "--without-kept-copy"
 
 
 def import_lock_options(target_env) -> dict:
@@ -459,8 +464,9 @@ def stream_restore_from_local_file(dump_file: Path, db_container_id: str, db_use
                 child = tx.exec_psql(db_container_id, "-i", "-U", db_user, "-d", db_name,
                                      "-v", "ON_ERROR_STOP=1", stdin=p_gunzip.stdout,
                                      stdout=subprocess.DEVNULL)
-                if child.wait() != 0:
-                    raise RuntimeError("database import command failed")
+                with stopped_on_interruption(child):
+                    if child.wait() != 0:
+                        raise RuntimeError("database import command failed")
         finally:
             if p_gunzip.stdout:
                 p_gunzip.stdout.close()
@@ -469,6 +475,22 @@ def stream_restore_from_local_file(dump_file: Path, db_container_id: str, db_use
         gz_rc = p_gunzip.wait()
         if gz_rc != 0:
             raise RuntimeError(f"gunzip failed: {gz_err}")
+
+
+@contextlib.contextmanager
+def stopped_on_interruption(child):
+    """A client left running after an interruption could still write, also into a database that is put back."""
+    try:
+        yield
+    except BaseException:
+        with stack_recovery.interrupts_held(), contextlib.suppress(Exception):
+            child.terminate()
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+        raise
 
 
 def run_migrations(project: str, tx=None):
@@ -483,8 +505,9 @@ def run_migrations(project: str, tx=None):
         tx.update_phase("migration", "running")
         try:
             child = tx.run_migrations(stdout=subprocess.DEVNULL)
-            if child.wait() != 0:
-                raise RuntimeError("database migration command failed")
+            with stopped_on_interruption(child):
+                if child.wait() != 0:
+                    raise RuntimeError("database migration command failed")
         except BaseException:
             with contextlib.suppress(Exception):
                 tx.update_phase("migration", "failed", error_code="migration-failed")
@@ -642,7 +665,186 @@ def discard_previous_database(tx, db_container_id: str, db_user: str, previous: 
     _psql(tx, db_container_id, "-U", db_user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c",
           f'DROP DATABASE IF EXISTS "{previous}" WITH (FORCE);')
     with contextlib.suppress(Exception):
-        tx.update_cutover(database_previous_dropped=True)
+        # The journal speaks about this cutover's own copy, not about an older one removed on the way.
+        if tx.record["cutover"].get("database_previous") == previous:
+            tx.update_cutover(database_previous_dropped=True)
+
+
+def uncompressed_dump_bytes(dump_file: Path) -> int:
+    """Size of the SQL text in the dump. Counted, because the gzip trailer wraps at 4 GiB."""
+    total = 0
+    with gzip.open(dump_file, "rb") as stream:
+        while chunk := stream.read(1 << 20):
+            total += len(chunk)
+    return total
+
+
+def database_free_bytes(db_container_id: str) -> int:
+    """Free bytes on the filesystem of the data directory, seen from the db container (the Docker disk of the host)."""
+    result = subprocess.run(
+        ["docker", "exec", db_container_id, "sh", "-c", 'df -Pk "${PGDATA:-/var/lib/postgresql/data}"'],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    lines = result.stdout.splitlines()
+    fields = lines[-1].split() if result.returncode == 0 and lines else []
+    if len(fields) < 6 or not fields[3].isdigit():
+        raise RuntimeError("free space of the database disk could not be determined")
+    return int(fields[3]) * 1024
+
+
+def kept_copy_names(tx, db_container_id: str, db_user: str, db_name: str) -> list:
+    """The kept copies of this database, read from Postgres: the recovery record forgets them after a later operation."""
+    out = _psql_output(tx, db_container_id, "-U", db_user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-Atc",
+                       "SELECT datname FROM pg_database ORDER BY datname;")
+    pattern = re.escape(db_name[:40]) + r"__prev_[0-9a-f]{12}"
+    return [name.strip() for name in out.splitlines() if re.fullmatch(pattern, name.strip())]
+
+
+def plan_kept_copy_space(tx, db_container_id: str, db_user: str, db_name: str, dump_bytes: int,
+                         reclaim: bool = True) -> list:
+    """Older kept copies that must be removed to make room for this restore's own copy (usually none).
+
+    Raises InsufficientCapacity when the new database does not fit next to the live one. Changes nothing; with `tx=None` nothing
+    needs to be stopped either.
+    """
+    live = database_exists(tx, db_container_id, db_user, db_name)
+    live_bytes = database_size_bytes(tx, db_container_id, db_user, db_name) if live else 0
+    free = database_free_bytes(db_container_id)
+    try:
+        require_capacity(free, live_bytes, dump_bytes)
+        return []
+    except InsufficientCapacity:
+        # Without a live database there is no own copy to make room for, and an older copy may be all that is left.
+        older = kept_copy_names(tx, db_container_id, db_user, db_name) if live and reclaim else []
+        if not older:
+            raise
+        reclaimable = sum(database_size_bytes(tx, db_container_id, db_user, name) for name in older)
+        require_capacity(free + reclaimable, live_bytes, dump_bytes)
+        return older
+
+
+def discard_older_copies(tx, db_container_id: str, db_user: str, db_name: str, keep: str | None) -> None:
+    """After a successful restore only `keep` remains. A failure here does not fail the restore; the next one tries again."""
+    remaining = []
+    try:
+        remaining = [name for name in kept_copy_names(tx, db_container_id, db_user, db_name) if name != keep]
+        while remaining:
+            discard_previous_database(tx, db_container_id, db_user, remaining[0], db_name)
+            log(f"Removed the older kept copy: {remaining.pop(0)}")
+    except Exception as exc:
+        names = f"; still present: {', '.join(remaining)}" if remaining else ""
+        log(f"WARNING: an older kept copy could not be removed ({failure_label(exc)}){names}.")
+
+
+def abort_restore(tx, db_container_id: str, db_user: str, db_name: str, failed_phase: str) -> bool:
+    """Put the previous database back; True when the application was released to run on it again.
+
+    It stays blocked when what is put back cannot be shown to be verified data: an earlier recovery never finished, or there was
+    no database at all.
+    """
+    def undo():
+        tx.stop_recovery_containers()
+        rollback_database(tx, db_container_id, db_user, db_name)
+
+    # A second interruption must not stop the rollback or the verification half way.
+    with stack_recovery.interrupts_held():
+        keep_blocked = tx.unverified_data or (tx.record.get("cutover") or {}).get("database_had_live") is False
+        # A `complete` that failed after marking the record must not leave a success behind.
+        tx.record["status"] = "recovery-required"
+        tx.rollback_cutover(undo, failed_phase=failed_phase, check_backend_http=False, keep_blocked=keep_blocked)
+    return not keep_blocked
+
+
+def pending_repair_ids(project: str, app: str, source: str) -> list:
+    """Repairs that earlier, rolled-back restores left open; a successful production restore closes them."""
+    try:
+        items = stack_recovery.pending_repairs(project, app, source)
+    except (OSError, stack_recovery.RecoveryError) as exc:
+        log(f"WARNING: open repairs could not be read ({failure_label(exc)}); this restore closes none of them.")
+        return []
+    return [item["repair_id"] for item in items if item.get("status") == "pending"]
+
+
+def restore_keeping_previous_database(tx, dump_file: Path, project: str, db_container_id: str, db_user: str, db_name: str,
+                                      operation_id: str, dump_bytes: int, repair_ids=()) -> str | None:
+    """Rename, import, migrate, check. Any failure or interruption puts the previous database back.
+
+    Returns the name of the kept copy, or None when the application had no database.
+    """
+    # Unique per attempt: a retried operation id must not collide with the copy its earlier success left.
+    previous = previous_database_name(db_name, f"{operation_id}:{uuid.uuid4().hex}")
+    phase = "capacity"
+    try:
+        # From here a killed process is visible to the next run, which restores before it does anything else.
+        tx.begin_cutover()
+        tx.mark_database_started()
+        for name in plan_kept_copy_space(tx, db_container_id, db_user, db_name, dump_bytes,
+                                         reclaim=not tx.unverified_data):
+            log(f"Removing the older kept copy {name}: its space is needed for the copy of this restore.")
+            discard_previous_database(tx, db_container_id, db_user, name, db_name)
+        phase = "import"
+        swap_in_database(tx, dump_file, db_container_id, db_user, db_name, previous)
+        phase = "migration"
+        run_migrations(project, tx=tx)
+        phase = "checks"
+        assert_schema_healthy(db_container_id, db_user, db_name, tx=tx)
+        phase = "health"
+        tx.complete(artifacts="not_applicable", migration="completed", checks="completed", satisfy_repair_ids=repair_ids)
+    except BaseException:
+        try:
+            abort_restore(tx, db_container_id, db_user, db_name, phase)
+        except BaseException as exc:
+            with contextlib.suppress(OSError):
+                log(f"ERROR: The previous database could not be put back ({failure_label(exc)}).")
+        raise
+    return previous if tx.record["cutover"].get("database_had_live") else None
+
+
+def restore_is_interrupted(project: str) -> bool:
+    """True when an earlier restore of this project still has to put its previous database back."""
+    record = stack_recovery.read_status(project) or {}
+    return (record.get("status") != "completed"
+            and (record.get("cutover") or {}).get("state") in stack_recovery.CUTOVER_UNRESOLVED)
+
+
+def operation_already_restored(project: str, operation_id: str) -> bool:
+    """A replay of a successful operation must report it, however full the disk is by now."""
+    try:
+        record = stack_recovery.read_status(project) or {}
+    except (OSError, stack_recovery.RecoveryError):
+        return False
+    return (record.get("operation_id") == operation_id and record.get("status") == "completed"
+            and record.get("refresh") != "failed")
+
+
+@contextlib.contextmanager
+def hangup_as_interrupt():
+    """A dropped SSH session must unwind like Ctrl-C so the previous database is put back; SIGHUP would just kill."""
+    hangup = getattr(signal, "SIGHUP", None)
+    if hangup is None or signal.getsignal(hangup) == signal.SIG_IGN:
+        yield
+        return
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    previous_handler = signal.signal(hangup, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(hangup, previous_handler or signal.SIG_DFL)
+
+
+def log_restore_outcome(tx_context, production: bool) -> None:
+    record = getattr(tx_context, "record", None)
+    if record is None:
+        return
+    log(stack_recovery.recovery_result(record))
+    if not production:
+        return
+    if record.get("status") != "completed":
+        log("Recovery is outstanding: the application stays blocked.")
+    elif record.get("rollback") == "completed":
+        log(f"The previous database is in place; observed application state: {record.get('application', 'unknown')}.")
 
 
 def check_remote_version(repository):
@@ -851,30 +1053,73 @@ def mode_import_only(args):
     operation_id = getattr(args, "operation_id", None) or uuid.uuid4().hex
     recovery_source = getattr(args, "recovery_source", None) or "manual"
     auto_restart = bool(getattr(args, "auto_restart", False))
-    tx_context = stack_recovery.RecoveryTransaction(
-        matched_project, args.app, operation_id, recovery_source,
-        expected_final="preserve" if auto_restart else "stopped",
-        auto_restart=auto_restart,
-        restart_left_stopped=bool(getattr(args, "restart_left_stopped", False)),
-        origin_run_id=getattr(args, "origin_run_id", None),
-        origin_attempt=getattr(args, "origin_attempt", None),
-        **import_lock_options(args.target_env),
-    )
+    production = args.target_env in PRODUCTION_ENV_NAMES
+    keep_copy = production and not getattr(args, "without_kept_copy", False)
+    if production and not keep_copy:
+        log(f"Override {WITHOUT_KEPT_COPY_FLAG}: the current database is dropped before the import; no copy of it is kept. "
+            "A successful restore also removes any kept copy of an earlier restore.")
+
+    tx_context = None
     try:
-        with tx_context as tx:
-            if tx.already_completed:
+        dump_bytes = uncompressed_dump_bytes(dump_file) if keep_copy else 0
+        while True:
+            if keep_copy:
+                # Before the transaction: a declined restore leaves the running application untouched.
+                try:
+                    plan_kept_copy_space(None, db_container_id, db_user, db_name, dump_bytes)
+                except InsufficientCapacity:
+                    if not (restore_is_interrupted(matched_project)
+                            or operation_already_restored(matched_project, operation_id)):
+                        raise
+            tx_context = stack_recovery.RecoveryTransaction(
+                matched_project, args.app, operation_id, recovery_source,
+                expected_final="preserve" if auto_restart else "stopped",
+                auto_restart=auto_restart,
+                restart_left_stopped=bool(getattr(args, "restart_left_stopped", False)),
+                origin_run_id=getattr(args, "origin_run_id", None),
+                origin_attempt=getattr(args, "origin_attempt", None),
+                **import_lock_options(args.target_env),
+            )
+            with tx_context as tx, hangup_as_interrupt() if production else contextlib.nullcontext():
+                if tx.already_completed:
+                    log(stack_recovery.recovery_result(tx.record))
+                    return 0
+                if production and tx.pending_rollback:
+                    log("An earlier restore was interrupted; putting its previous database back first.")
+                    if abort_restore(tx, db_container_id, db_user, db_name, "interrupted"):
+                        continue  # the old state is complete again; this restore gets its own transaction
+                previous = None
+                repairs = pending_repair_ids(matched_project, args.app, recovery_source) if production else []
+                if keep_copy:
+                    previous = restore_keeping_previous_database(
+                        tx, dump_file, matched_project, db_container_id, db_user, db_name, operation_id, dump_bytes, repairs)
+                else:
+                    import_database(tx, dump_file, db_container_id, db_user, db_name)
+                    run_migrations(matched_project, tx=tx)
+                    assert_schema_healthy(db_container_id, db_user, db_name, tx=tx)
+                    tx.complete(artifacts="not_applicable", migration="completed", checks="completed",
+                                satisfy_repair_ids=repairs)
                 log(stack_recovery.recovery_result(tx.record))
-                return 0
-            import_database(tx, dump_file, db_container_id, db_user, db_name)
-            run_migrations(matched_project, tx=tx)
-            assert_schema_healthy(db_container_id, db_user, db_name, tx=tx)
-            tx.complete(artifacts="not_applicable", migration="completed", checks="completed")
-            log(stack_recovery.recovery_result(tx.record))
+                if production:
+                    if previous:
+                        log(f"Kept copy of the previous database: {previous} (removed by the next successful restore).")
+                    discard_older_copies(tx, db_container_id, db_user, db_name, keep=previous)
+            break
+    except InsufficientCapacity:
+        log(f"ERROR: Restore declined ({CAPACITY_DECLINE_REASON}): the database disk cannot hold the new database next to the "
+            f"current one; the current database was not changed. To restore without a kept copy pass {WITHOUT_KEPT_COPY_FLAG}.")
+        log_restore_outcome(tx_context, production)
+        sys.exit(1)
     except Exception as e:
         log(f"ERROR: Import failed ({failure_label(e)}).")
-        if getattr(tx_context, "record", None) is not None:
-            log(stack_recovery.recovery_result(tx_context.record))
+        log_restore_outcome(tx_context, production)
         sys.exit(1)
+    except BaseException:
+        # Interruption or a failed schema check: production still says whether recovery is outstanding.
+        if production:
+            with contextlib.suppress(OSError):
+                log_restore_outcome(tx_context, production)
+        raise
 
     log(f"App {args.app} database restore completed for {args.target_env}; observed application state: {tx_context.record.get('application', 'unknown')}.")
     return 0
@@ -907,6 +1152,12 @@ def main():
     parser.add_argument("--origin-attempt", help="Originating workflow attempt number for repair evidence.")
     parser.add_argument("--auto-restart", action="store_true", help="Explicitly restore eligible application services after all checks pass.")
     parser.add_argument("--restart-left-stopped", action="store_true", help="Also restart previously stopped non-one-shot services after successful recovery.")
+    parser.add_argument(
+        WITHOUT_KEPT_COPY_FLAG, action="store_true",
+        help="Production import-only: drop the current database before the import instead of keeping it until the new one "
+             "is proven. For a disk that cannot hold both. A successful restore also removes any kept copy of an "
+             "earlier restore.",
+    )
     args = parser.parse_args()
 
     if args.mode == "in-place":
