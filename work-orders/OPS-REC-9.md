@@ -18,7 +18,7 @@ WO-Format: 2
 
 ## Scope + non-goals
 - Chunk 1 (now): `webapp-ops-scripts`, outcomes 1 to 4 and the command-line form of outcome 5.
-- Chunk 2 (after WM-INF-240 is landed): the restore receiver, the restore client and `agent_apply.py restore` carry the new reasons and the override; both receiver pins move; runbook text. Applied host by host.
+- Chunk 2 (after WM-INF-240 is landed): the restore receiver, the restore client and `agent_apply.py restore` carry the new reasons. The override is an operator-only form of the same command, started from the operator's own terminal like `--in-window`: an agent never passes it, and the command check for agents refuses it (proven by a test or an existing rule before the landing). The pins of `restore.py` and `stack_recovery.py` move together; runbook text. Applied host by host.
 - Non-goals: a command that switches back to the kept copy after a successful restore; the media files of an app (database only, as today); the nightly staging restore; the in-place mode.
 - Carried: none
 
@@ -78,6 +78,8 @@ Register row via `wo.py`; `in-review` after chunk 1 with chunk 2 named, `done` a
 ## Gate record
 
 Gate #1 approved by the operator 2026-12-22 (Infra Expertenchat local_352c82ad, answer "Beide freigeben (Recommended)"). Decisions of the same round: the old copy is kept after a successful restore ("Behalten (Recommended)"); a lack of space declines the restore, with an explicit override in the operator's own terminal ("Restore ablehnen (Recommended)"). Applies on servers not before 2026-12-23.
+
+Clarified by the Infra Expertenchat 2026-12-22 after chunk 1: the chunk 2 line contradicted outcome 5. Outcome 5 and the operator's decision hold (override only from the own terminal); no scope change. Chunk 1 (7b4cfa1) checked against the Envelope and accepted.
 
 ## Completion
 
