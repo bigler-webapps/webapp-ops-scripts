@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "wo": "OPS-REC-9",
+  "criteria": [
+    {
+      "id": "OPS-REC-9-T1",
+      "type": "T",
+      "scope": "ops-scripts"
+    }
+  ]
+}
