@@ -207,8 +207,13 @@ All through `agent_apply.py`, all `ok`; slot from the Infra Expertenchat.
   `a9de5901`; the receiver pins before stage 2 were `1b5e6e27` (backup) and `43904cc6` (restore). Returning is a
   reviewed code change (literal pin asserts and the copy lists with `restic_rotation.py`), not only a pin value. No way
   back was needed.
-- Open: the nightly backup and the nightly staging restore of 2026-12-23 from the new repositories and a green B2 check
-  on every host, read after 07:10 UTC. A manual `restore` from a named older snapshot has not been run live.
+- Live evidence of the first night, read by the Infra Expertenchat 2026-12-23 09:20 UTC, all through `agent_apply.py`:
+  - Nightly backup (`diagnose backup-state`): `ok`; all four hosts `success`, `verified`, `local_ok` and `retention_ok`.
+    `restore-plan <host> <app> zip-file latest` names the same snapshots, all in `restic-20261221`: innoservice-prod
+    `6217e64e` 02:27:24, mhaas-prod `cc063881` 02:39:07, main-prod `85ef6e32` 02:26:07, research-prod `eb01e9b9` 02:35:38.
+  - Nightly staging restore (`diagnose restore-verdict`): `ok` for 2026-12-23, all 16 apps `restored`, no rollback.
+  - Regular 07:00 B2 check (`diagnose restic-check-status`): every host and the aggregate `ok`.
+- Not run live: a manual `restore` from a named older snapshot, and the first rotation to the next 14-day repository.
 
 ### Stage 1 (2026-12-10)
 
