@@ -100,6 +100,21 @@ For chunk 2:
 - `restore.py` and `stack_recovery.py` move together: the new code calls `keep_blocked`, `stop_recovery_containers` and `interrupts_held`. Every commit pin and file hash on either module moves in the same step.
 - Runbook: a killed restore (SIGKILL, reboot) stays blocked until the next production restore puts the old database back first; a missing kept copy needs manual recovery; with the override on a full disk an older kept copy is removed only after success, so the import can still run out of space.
 
+Chunk 2 (2026-12-23): landed as webapp-operations 81e7e90 (WOPS-INF-41) and webapp-management 69fae9e9 (WM-OPS-16). The pins of `restore.py` and `stack_recovery.py` are on 7b4cfa1, the restore client pin `_OPS_RESTORE_CLIENT_REF` on 81e7e90. The review records of chunk 2 are in those two work orders.
+
+Override stays operator-only (outcome 5): `.claude/hooks/gate-agent-apply.py` asks for a plain production restore and denies every form of `--without-kept-copy` (7 forms checked against `decide()`; existing test `.claude/hooks/tests/test_gate_agent_apply_restore.py`). No hook change.
+
+L1 (2026-12-23, local PostgreSQL containers, `restore.py` and its modules at 7b4cfa1, `--target-env production --auto-restart`, no production data):
+
+- Success: exit 0. Before: live marker `old-data`. After: live `restored-data`, kept copy `l1db__prev_1005970b1e2c` with `old-data`, backend running, output names the kept copy.
+- Forced failure (a dump table without a primary key fails the schema check): exit 1, cutover `rolled_back`, failed phase `checks`, output "The previous database is in place; observed application state: running." Live unchanged, the kept copy of the first run still there.
+
+Staging: no named apply delivers the new private modules of the staging receiver (`/usr/local/lib/dbrecv`). The next full staging play from the controller does, and needs its sources from webapp-ops-scripts 7b4cfa1 (the role asserts the new hashes). The nightly staging restore does not depend on it.
+
+Applies (2026-12-23, operator-confirmed per call, all `ok`): `ops-restore-client-install`, `ops-agent-runs-install` (each with no release in flight), then `backup-receiver-enable-` innoservice-prod, mhaas-prod, main-prod, research-prod. After each host a read-only `restore-plan <host> <app> zip-file latest` returned the snapshot of the same day (innoservice, gustav, spesix, hpc-bridge). No production data was restored.
+
+Follow-up: the gate's ask text for a production restore still says that live data is dropped and that there is no rollback (wording only).
+
 
 <!-- acceptance:begin -->
 Acceptance (tests, ; derived cause: none)
