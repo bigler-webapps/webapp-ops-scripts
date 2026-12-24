@@ -598,7 +598,7 @@ def begin_provisioning_reservation(run_id: str, *, lock_path: Path | str = LOCK_
     identity = _safe_component(run_id, "provisioning run id")
     root = Path(state_root)
     with _raw_host_lock(lock_path, lock_timeout):
-        _check_hram_admission()
+        _check_hram_admission(host_lock_held=True)
         _mkdir_state_root(root, test_path=root != STATE_ROOT)
         existing = _read_json(_host_reservation_path(root))
         if existing:
@@ -632,7 +632,7 @@ def finish_provisioning_reservation(run_id: str, *, success: bool,
     root = Path(state_root)
     path = _host_reservation_path(root)
     with _raw_host_lock(lock_path, lock_timeout):
-        _check_hram_admission()
+        _check_hram_admission(host_lock_held=True)
         current = _read_json(path)
         if not current:
             raise RecoveryError("no host provisioning reservation exists")
@@ -667,8 +667,30 @@ def _hram_admission_enabled() -> bool:
     return _hram_admission._hram_admission_enabled(sys.modules[__name__])
 
 
-def _check_hram_admission() -> None:
-    return _hram_admission._check_hram_admission(sys.modules[__name__])
+def _check_hram_admission(*, host_lock_held: bool = False) -> None:
+    """Refuse while an hram reservation is active; remove a cleared one if allowed.
+
+    Only root that states it already holds the host lock may remove a record.
+    The removal is done here because release_hram_admission takes that lock itself.
+    """
+    if not host_lock_held or os.geteuid() != 0:
+        return _hram_admission._check_hram_admission(sys.modules[__name__])
+    if not _hram_admission_enabled():
+        return
+    directory = _open_hram_admission_dir()
+    try:
+        record = _read_hram_admission(directory)
+        if record is None:
+            return
+        if not _hram_admission._clearance(sys.modules[__name__], record):
+            raise RecoveryError("hram operation reservation is active; writer refused")
+        try:
+            os.unlink("active.json", dir_fd=directory)
+            os.fsync(directory)
+        except OSError as exc:
+            raise RecoveryError("hram operation reservation could not be removed; writer refused") from exc
+    finally:
+        os.close(directory)
 
 
 def reserve_hram_admission(project: str, operation: str, operation_id: str, container_id: str, container_started_at: str, deadline: float, *,
@@ -687,14 +709,16 @@ def release_hram_admission(*, lock_path: Path | str = LOCK_PATH, lock_timeout: f
 
 
 def admit_writer(project: str | None, state_root: Path | str = STATE_ROOT, *,
-                 _allow_auto_restart_marker: bool = False) -> None:
+                 _allow_auto_restart_marker: bool = False, _host_lock_held: bool = False) -> None:
     """Fail closed while a durable recovery barrier is present.
 
     This is an ordinary-writer check and has no recovery-ID bypass. Authorized
     recovery uses RecoveryTransaction, whose receiver boundary authenticates
-    source and operation independently.
+    source and operation independently. _host_lock_held is internal: only a
+    caller already holding the host lock sets it, which allows removing a
+    cleared hram reservation.
     """
-    _check_hram_admission()
+    _check_hram_admission(host_lock_held=_host_lock_held)
     reservation = read_host_reservation(state_root)
     if reservation:
         raise RecoveryError("host provisioning reservation is active; ordinary writer refused")
@@ -754,7 +778,7 @@ class WriterGuard:
                         raise RecoveryError("timed out waiting for destination recovery lock")
                     time.sleep(min(0.1, max(deadline - time.monotonic(), 0)))
         try:
-            admit_writer(self.project, self.state_root)
+            admit_writer(self.project, self.state_root, _host_lock_held=True)
         except BaseException:
             if not self._nested and self.fd is not None:
                 os.close(self.fd)
@@ -792,7 +816,7 @@ def reconcile_completed_maintenance_reboot(*, lock_path: Path | str = LOCK_PATH,
                                           state_root: Path | str = STATE_ROOT) -> None:
     """A different kernel boot proves the old reboot requester has terminated."""
     with _raw_host_lock(lock_path):
-        _check_hram_admission()
+        _check_hram_admission(host_lock_held=True)
         current = read_host_reservation(state_root)
         if (current and current.get("kind") == "maintenance-reboot"
                 and current.get("boot_id") != _boot_id()):
@@ -834,7 +858,7 @@ def automatic_restart_guard(project: str, *, lock_path: Path | str = LOCK_PATH,
                             state_root: Path | str = STATE_ROOT, lock_timeout: float = 30.0):
     """Lock-aware fixed adapter admission that can reconcile its own marker."""
     with _raw_host_lock(lock_path, lock_timeout, read_only=True) as fd:
-        admit_writer(project, state_root, _allow_auto_restart_marker=True)
+        admit_writer(project, state_root, _allow_auto_restart_marker=True, _host_lock_held=True)
         yield fd
 
 
@@ -1015,7 +1039,7 @@ class RecoveryTransaction:
             self._entered = True
             return self
         try:
-            _check_hram_admission()
+            _check_hram_admission(host_lock_held=True)
             if read_host_reservation(self.state_root):
                 raise RecoveryError("host provisioning reservation is active; recovery refused")
             if read_auto_restart(self.state_root):
@@ -1653,7 +1677,7 @@ class StagingDeployAdmission(RecoveryTransaction):
             raise RecoveryError("deploy admission requires a fresh host lock")
         self._acquire()
         try:
-            _check_hram_admission()
+            _check_hram_admission(host_lock_held=True)
             if read_host_reservation(self.state_root) or read_auto_restart(self.state_root):
                 raise RecoveryError("host maintenance is unresolved")
             record = read_status(self.project, self.state_root)

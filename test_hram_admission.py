@@ -42,6 +42,9 @@ def admission(tmp_path, monkeypatch):
         return os.stat_result(values)
     monkeypatch.setattr(os, "lstat", trusted_lstat)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
+    # Reserved containers count as still running; a missing one would clear the record.
+    monkeypatch.setattr(recovery._hram_admission, "_inspect_container",
+                        lambda container_id: {"Id": container_id, "State": {"Running": True, "StartedAt": "start-1"}})
     return directory, root, lock
 
 
@@ -305,8 +308,10 @@ def _exercise_extra_writer(kind, root, lock):
 
 
 @pytest.mark.parametrize("kind", ["begin", "finish", "reconcile", "deploy", "recovery"])
-def test_waiting_extra_writer_checks_marker_under_lock(admission, kind):
+def test_waiting_extra_writer_checks_marker_under_lock(admission, monkeypatch, kind):
     directory, root, lock = admission
+    # Same boot and before the deadline of the marker written below.
+    monkeypatch.setattr(recovery._hram_admission, "_clock_snapshot", lambda: (1001, 2, "a" * 36))
     if kind in {"finish", "reconcile"}:
         recovery._write_json(recovery._host_reservation_path(root),
                              {"schema": 1, "run_id": "run-1", "status": "running"})
